@@ -1,0 +1,16 @@
+# Initial security and reliability audit
+
+Baseline reviewed from the local checkout at `cc61be5`. The configured remote is a fork. The audit covers application modules, tests and mocks, Compose, container builds, CI, packaging, and host scripts. Canon protocol observations below come from the source and synthetic fixtures.
+
+| Severity | Baseline location | Finding and remediation |
+|---|---|---|
+| Critical | `image_canon/api.py`, `downloader.py` | Custom API origins and arbitrary listing URLs accept direct requests. Default redirect handling can replay custom credential headers or bodies. Bind requests by purpose to explicit origins, validate storage URLs, reject redirects before retransmission, and connect only to validated public DNS answers with TLS hostname verification. |
+| High | `image_canon/api.py`, `auth.py`, `login.py`, `cli.py` | Debug and error paths expose bodies, response headers, callback URLs and exception text. The browser exports its full cookie jar and the API replays it without domain scope. Store only required session material and emit fixed diagnostic fields. |
+| High | `image_canon/login.py`, `scripts/login.sh`, `docker-compose.yml` | Callback matching accepts arbitrary origins, state is unused, Chromium is unsandboxed, and X11 access is broadened. Prefer the first-party session cookie after the Canon application processes its own callback in a fresh sandboxed workstation browser. |
+| High | `image_canon/auth.py`, `scripts/export-auth-env.*` | Predictable temporary names, chmod after writing, and env-to-file fallback allow unsafe credential storage. Use exclusive private creation and descriptor-relative atomic replacement, and remove env exports from deployment. |
+| High | `image_canon/downloader.py` | Partial files are appended without a version validator or full range validation. Path components can be symlinks and replacement clobbers existing files. Anchor filesystem operations, restart or conditionally resume with strong validators, check integrity, and publish without clobbering. |
+| High | `Dockerfile`, `requirements*.txt`, `.github/workflows/ci.yml` | Mutable base and action references, unlocked dependencies and absent vulnerability scans leave builds unreviewable. Pin inputs, verify Python package hashes, and scan resolved dependencies and images in CI. |
+| Medium | `docker-compose.yml` | Runtime is already non-root by default but retains default capabilities and writable root, has no resource limits or health check, and injects credential environment variables. Harden the service and mount credential storage. |
+| High | `image_canon/downloader.py`, `api.py` | Preview and original share a manifest key. Classify conservatively, opt in to previews, migrate legacy entries, and retry pending originals on each pass. |
+| Medium | `image_canon/downloader.py`, `cli.py`, `auth.py` | Concurrent writers, repeated cursors, mutating dry runs, unconditional success timestamps, and unbounded daemon failure patterns compromise unattended operation. Add locking, bounded retries, conservative recovery and health state. |
+| Medium | `tests/` | Existing synthetic tests exercise signing, listing, refresh and smoke paths. Add negative tests for boundary violations, interrupted downloads and operational failures. |
