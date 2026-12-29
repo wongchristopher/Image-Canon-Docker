@@ -1,6 +1,5 @@
 # credentials / local state
-config/auth.json
-config/auth.local.json
+config/
 auth.env
 .env
 downloads/

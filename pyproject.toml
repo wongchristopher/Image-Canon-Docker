@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -25,13 +25,15 @@ classifiers = [
   "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
 ]
 dependencies = [
-  "boto3>=1.34,<2",
-  "requests>=2.31,<3",
+  "boto3>=1.45,<2",
+  "certifi>=2026.11.20",
+  "defusedxml==0.7.1",
+  "urllib3>=2.8.1,<3",
 ]
 
 [project.optional-dependencies]
-login = ["playwright>=1.44"]
-test = ["pytest>=8", "botocore>=1.34"]
+login = ["playwright>=1.59,<2"]
+test = ["pytest>=9,<10"]
 
 [project.scripts]
 image-canon-sync = "image_canon.cli:main"
@@ -42,3 +44,6 @@ packages = ["image_canon"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

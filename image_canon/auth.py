@@ -1,291 +1,315 @@
-"""Authentication storage and refresh for the image.canon client.
-
-The web application stores its session in cookies such as ``ihub.user.v0``.
-That JSON contains the Canon ID ID token and temporary AWS credentials used to
-sign requests to the image.canon API gateway.  We keep the same information in
-a local JSON file, with permissions ``600``.
-"""
+"""Private storage and coordinated renewal of the Canon session."""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
+import re
 import secrets
 import time
-import urllib.parse
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from urllib.parse import unquote
+
+from .filesystem import atomic_write, directory, file_lock, read_file
 
 DEFAULT_REGION = "eu-west-1"
+USER_COOKIE = "ihub.user.v0"
+BUCKET_COOKIE = "ihub.iHubBucketInfo.v0"
 
 
 class AuthError(RuntimeError):
-    """The session is missing, invalid, or needs a fresh login."""
+    """Interactive login is required or the local credential file is unsafe."""
 
 
 @dataclass
 class Auth:
     path: Path
-    user: Dict[str, Any]
-    cookies: Dict[str, str] = field(default_factory=dict)
-    bucket: Dict[str, Any] = field(default_factory=lambda: {"region_code": DEFAULT_REGION})
-    saved_at: Optional[str] = None
+    user: dict = field(repr=False)
+    cookies: list = field(default_factory=list, repr=False)
+    bucket: dict = field(
+        default_factory=lambda: {"region_code": DEFAULT_REGION}, repr=False
+    )
+    saved_at: str | None = None
+    generation: str | None = None
 
-    def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _save(self, fd):
+        user = normalize_user(self.user)
         payload = {
-            "version": 1,
-            "saved_at": self.saved_at or _now_iso(),
-            "user": self.user,
-            "cookies": self.cookies,
+            "version": 2,
+            "saved_at": _now_iso(),
+            "user": user,
+            "cookies": normalize_cookies(self.cookies),
             "bucket": self.bucket,
+            "generation": secrets.token_hex(12),
         }
+        atomic_write(
+            fd, self.path.name, json.dumps(payload, separators=(",", ":")).encode()
+        )
         self.saved_at = payload["saved_at"]
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.generation = payload["generation"]
+
+    def save(self):
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.path)
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+            with directory(self.path.parent, create=True) as fd:
+                with file_lock(fd, self.path.name + ".lock", blocking=True):
+                    self._save(fd)
+        except (OSError, ValueError):
+            raise AuthError("Could not safely save the credential file") from None
 
 
-def _now_iso() -> str:
+def _now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _b64url_decode(segment: str) -> bytes:
-    padding = "=" * (-len(segment) % 4)
-    return base64.urlsafe_b64decode(segment + padding)
-
-
-def jwt_payload(id_token: str) -> Dict[str, Any]:
-    """Decode the payload of a JWT without verifying its signature.
-
-    This is only used to read the expiry/subject for logging and refresh
-    decisions.  The token is still validated by Canon/STS when it is used.
-    """
-
-    parts = id_token.split(".")
-    if len(parts) != 3:
-        raise AuthError("Not a JWT-like ID token")
+def jwt_payload(id_token):
+    """Read expiry for scheduling. Canon and AWS validate the token."""
     try:
-        payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
-    except Exception as exc:  # pragma: no cover - malformed token
-        raise AuthError("Could not decode ID token payload") from exc
-    if not isinstance(payload, dict):
-        raise AuthError("ID token payload is not an object")
-    return payload
+        _, payload, _ = id_token.split(".")
+        decoded = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        )
+        if not isinstance(decoded, dict):
+            raise ValueError
+        return decoded
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        raise AuthError("Invalid ID token. Run interactive login") from None
 
 
-def id_token_expiry_ms(id_token: str) -> int:
-    payload = jwt_payload(id_token)
-    exp = payload.get("exp")
-    if isinstance(exp, (int, float)):
-        return int(exp * 1000)
-    return 0
+def id_token_expiry_ms(id_token):
+    try:
+        return int(jwt_payload(id_token).get("exp", 0) * 1000)
+    except (TypeError, ValueError, OverflowError):
+        raise AuthError("Invalid token expiry") from None
 
 
-def user_token_time_ms(user: Dict[str, Any]) -> int:
-    value = user.get("token_timeStamp")
-    if isinstance(value, (int, float)):
-        return int(value)
-    return 0
-
-
-def needs_refresh(auth: Auth, skew_ms: int = 5 * 60 * 1000) -> bool:
-    expiry = id_token_expiry_ms(auth.user.get("idToken", ""))
-    if expiry <= 0:
-        expiry = user_token_time_ms(auth.user)
-    return (time.time() * 1000) + skew_ms >= expiry
-
-
-def _cookie_json(cookies: Dict[str, str], name: str) -> Optional[Dict[str, Any]]:
-    raw = cookies.get(name)
-    if raw is None:
-        return None
-    for candidate in (raw, urllib.parse.unquote(raw)):
+def needs_refresh(auth, skew_ms=5 * 60 * 1000):
+    expiry = id_token_expiry_ms(auth.user["idToken"]) or auth.user.get(
+        "token_timeStamp", 0
+    )
+    expiration = auth.user.get("Credentials", {}).get("Expiration")
+    if expiration:
         try:
-            value = json.loads(candidate)
+            sts_expiry = int(
+                datetime.fromisoformat(expiration.replace("Z", "+00:00")).timestamp()
+                * 1000
+            )
+            expiry = min(expiry, sts_expiry)
+        except (ValueError, OverflowError, OSError):
+            return True
+    return time.time() * 1000 + skew_ms >= expiry
+
+
+def _cookie_json(cookies, name):
+    for cookie in cookies:
+        if cookie["name"] != name:
+            continue
+        try:
+            value = json.loads(unquote(cookie["value"]))
             if isinstance(value, dict):
                 return value
-        except Exception:
+        except ValueError:
             continue
     return None
 
 
-def _update_user_cookie(auth: Auth) -> None:
-    """Mirror the refreshed user data into the ihub.user.v0 cookie.
-
-    The API sends the ID token in the ``userid`` header, but the browser
-    session cookie is part of the saved session.  Leaving it stale means later
-    logins/refreshes depend on an old token, so update it in the same encoding
-    the original cookie used.
-    """
-
-    name = "ihub.user.v0"
-    raw = auth.cookies.get(name)
-    if raw is None:
-        return
-    quoted = False
-    try:
-        json.loads(raw)
-    except Exception:
-        try:
-            json.loads(urllib.parse.unquote(raw))
-        except Exception:
-            return
-        quoted = True
-    new_raw = json.dumps(auth.user, separators=(",", ":"), ensure_ascii=False)
-    auth.cookies[name] = urllib.parse.quote(new_raw, safe="") if quoted else new_raw
-
-
-def _env_auth_json() -> Optional[str]:
-    """Return auth JSON from AUTH_JSON / AUTH_JSON_B64, if set."""
-
-    raw = os.environ.get("AUTH_JSON") or os.environ.get("IMAGE_CANON_AUTH_JSON")
-    if raw:
-        return raw
-
-    encoded = os.environ.get("AUTH_JSON_B64") or os.environ.get(
-        "IMAGE_CANON_AUTH_JSON_B64"
-    )
-    if encoded:
-        try:
-            return base64.b64decode(encoded).decode("utf-8")
-        except Exception as exc:
-            raise AuthError("AUTH_JSON_B64 is not valid base64") from exc
-    return None
-
-
-def auth_from_cookie(
-    user_cookie: Dict[str, Any],
-    cookies: Dict[str, str],
-    path: Path,
-) -> Auth:
-    if not user_cookie.get("idToken"):
-        raise AuthError("ihub.user.v0 cookie does not contain an idToken")
-    if not user_cookie.get("Credentials", {}).get("AccessKeyId"):
-        raise AuthError("ihub.user.v0 cookie does not contain AWS credentials")
-
-    bucket = _cookie_json(cookies, "ihub.iHubBucketInfo.v0") or {}
-    if not bucket.get("region_code"):
-        bucket = {"region_code": DEFAULT_REGION}
-    return Auth(
-        path=path,
-        user=user_cookie,
-        cookies=dict(cookies),
-        bucket=bucket,
-        saved_at=_now_iso(),
-    )
-
-
-def _auth_from_payload(raw: Any, path: Path) -> Auth:
-    if not isinstance(raw, dict):
-        raise AuthError(f"Auth file is not a JSON object: {path}")
-
-    user = raw.get("user") or {}
-    if not user.get("idToken"):
-        raise AuthError(f"Auth file has no idToken: {path}")
-    if not (user.get("Credentials") or {}).get("AccessKeyId"):
-        raise AuthError(f"Auth file has no AWS credentials: {path}")
-
-    cookies = raw.get("cookies") or {}
-    if not isinstance(cookies, dict):
-        cookies = {}
-    bucket = raw.get("bucket") or {}
-    if not bucket.get("region_code"):
-        bucket = {"region_code": DEFAULT_REGION}
-    return Auth(
-        path=path,
-        user=user,
-        cookies={str(k): str(v) for k, v in cookies.items()},
-        bucket=bucket,
-        saved_at=raw.get("saved_at"),
-    )
-
-
-def _load_auth_file(path: Path) -> Auth:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise AuthError(f"Auth file not found: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise AuthError(f"Auth file is not valid JSON: {path}") from exc
-    return _auth_from_payload(raw, path)
-
-
-def load_auth(path: Path) -> Auth:
-    if path.exists():
-        return _load_auth_file(path)
-
-    env_raw = _env_auth_json()
-    if not env_raw:
-        raise AuthError(
-            f"Auth file not found: {path}. Set AUTH_FILE to a mounted auth file, "
-            "or provide AUTH_JSON / AUTH_JSON_B64 for a headless deploy."
+def normalize_cookies(cookies):
+    if not isinstance(cookies, list):
+        # v1 omitted scoping attributes. Do not infer a network cookie scope.
+        return []
+    result = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict) or cookie.get("name") != USER_COOKIE:
+            continue
+        if cookie.get("domain") not in (
+            "ihub.image.canon",
+            "prd-fe-api.ihub.image.canon",
+            ".ihub.image.canon",
+            ".image.canon",
+        ):
+            continue
+        if not all(isinstance(cookie.get(key), str) for key in ("value", "path")):
+            continue
+        if not isinstance(cookie.get("expires"), (int, float)):
+            continue
+        result.append(
+            {
+                key: cookie[key]
+                for key in (
+                    "name",
+                    "value",
+                    "domain",
+                    "path",
+                    "expires",
+                    "secure",
+                    "httpOnly",
+                    "sameSite",
+                    "partitionKey",
+                )
+                if key in cookie
+            }
         )
+    return result
 
-    candidates = [
-        path,
-        Path(os.environ.get("IMAGE_CANON_AUTH_FALLBACK", "/tmp/image-canon-auth.json")),
-    ]
-    last_error: Optional[OSError] = None
-    for candidate in candidates:
-        try:
-            candidate.parent.mkdir(parents=True, exist_ok=True)
-            candidate.write_text(env_raw, encoding="utf-8")
-            try:
-                os.chmod(candidate, 0o600)
-            except OSError:
-                pass
-            return _load_auth_file(candidate)
-        except OSError as exc:
-            last_error = exc
 
-    raise AuthError(
-        f"AUTH_JSON is set but no writable auth file was available: {last_error}"
+def refresh_cookie_header(auth):
+    host = "prd-fe-api.ihub.image.canon"
+    request_path = "/refreshTokenWeb"
+    matches = []
+    for cookie in normalize_cookies(auth.cookies):
+        domain = cookie["domain"]
+        path = cookie["path"]
+        if domain != host and not (domain.startswith(".") and host.endswith(domain)):
+            continue
+        if not path.startswith("/") or not (
+            request_path == path or request_path.startswith(path.rstrip("/") + "/")
+        ):
+            continue
+        expires = cookie["expires"]
+        if not (expires == -1 or expires > time.time()) or cookie.get("partitionKey"):
+            continue
+        if re.fullmatch(
+            r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+", cookie["value"]
+        ):
+            matches.append((path, cookie["value"]))
+    return "; ".join(
+        f"{USER_COOKIE}={value}"
+        for _, value in sorted(matches, key=lambda pair: -len(pair[0]))
     )
 
 
-def refresh_session(auth: Auth, api: Any) -> None:
-    """Refresh the ID token and temporary AWS credentials.
+def normalize_user(user):
+    if not isinstance(user, dict) or not isinstance(user.get("idToken"), str):
+        raise AuthError("Credential file is missing an ID token")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32768}", user["idToken"]):
+        raise AuthError("Invalid ID token")
+    credentials = user.get("Credentials")
+    required = ("AccessKeyId", "SecretAccessKey", "SessionToken")
+    if not isinstance(credentials, dict) or any(
+        not isinstance(credentials.get(key), str)
+        or not re.fullmatch(r"[\x21-\x7e]{1,32768}", credentials[key])
+        for key in required
+    ):
+        raise AuthError("Missing or invalid temporary AWS credentials")
+    result = {
+        "idToken": user["idToken"],
+        "Credentials": {key: credentials[key] for key in required},
+    }
+    if isinstance(credentials.get("Expiration"), str):
+        result["Credentials"]["Expiration"] = credentials["Expiration"]
+    if type(user.get("token_timeStamp")) is int:
+        result["token_timeStamp"] = user["token_timeStamp"]
+    return result
 
-    ``api`` must provide ``refresh_token(id_token, nonce)`` and
-    ``sts_credentials(id_token)``.  The nonce is deliberately fresh on every
-    call: the web client creates a new one for every refresh.
-    """
 
-    if not auth.user.get("idToken"):
-        raise AuthError("Missing idToken; please log in again")
+def _from_payload(raw, path):
+    if not isinstance(raw, dict) or raw.get("version", 1) not in (1, 2):
+        raise AuthError("Unsupported credential file format")
+    bucket = raw.get("bucket")
+    return Auth(
+        path,
+        normalize_user(raw.get("user")),
+        normalize_cookies(raw.get("cookies")),
+        bucket if isinstance(bucket, dict) else {},
+        raw.get("saved_at"),
+        raw.get("generation"),
+    )
 
-    nonce = secrets.token_hex(16)
+
+def _load(fd, path):
+    return _from_payload(json.loads(read_file(fd, path.name, private=True)), path)
+
+
+def load_auth(path, *, migrate_env=True):
     try:
-        refreshed = api.refresh_token(auth.user["idToken"], nonce)
-    except Exception as exc:
-        raise AuthError(f"Could not refresh token: {exc}") from exc
+        with directory(path.parent) as fd:
+            return _load(fd, path)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        raise AuthError(
+            "Cannot read credential file. Verify ownership, mode 0600 and directory safety"
+        ) from None
 
-    new_id_token = refreshed.get("idToken")
-    if not new_id_token:
-        raise AuthError("Token refresh did not return an idToken; please log in again")
-
+    if not migrate_env:
+        raise AuthError("Credential file missing. Run interactive login")
     try:
-        credentials = api.sts_credentials(new_id_token)
-    except Exception as exc:
-        raise AuthError(f"Could not get temporary AWS credentials: {exc}") from exc
+        env = os.environ.get("AUTH_JSON") or os.environ.get("IMAGE_CANON_AUTH_JSON")
+        encoded = os.environ.get("AUTH_JSON_B64") or os.environ.get(
+            "IMAGE_CANON_AUTH_JSON_B64"
+        )
+        if env or encoded:
+            raw = env if env else base64.b64decode(encoded, validate=True)
+            with directory(path.parent, create=True) as fd:
+                with file_lock(fd, path.name + ".lock", blocking=True):
+                    try:
+                        return _load(fd, path)
+                    except FileNotFoundError:
+                        auth = _from_payload(json.loads(raw), path)
+                        auth._save(fd)
+                        return auth
+    except (OSError, ValueError):
+        raise AuthError("Could not securely import legacy credentials") from None
+    raise AuthError("Credential file missing. Run interactive login")
 
-    auth.user["idToken"] = new_id_token
-    auth.user["Credentials"] = credentials
-    auth.user["token_timeStamp"] = id_token_expiry_ms(new_id_token)
-    _update_user_cookie(auth)
-    sync_cookies = getattr(api, "sync_auth_cookies", None)
-    if callable(sync_cookies):
-        sync_cookies(auth)
-    auth.saved_at = _now_iso()
-    auth.save()
+
+def refresh_session(
+    auth, api, *, rejected_token=None, rejected_generation=None, only_if_needed=False
+):
+    from .api import ApiError
+    from .network import NetworkError
+
+    observed = rejected_token or auth.user["idToken"]
+    generation = auth.generation if rejected_token is None else rejected_generation
+    try:
+        with directory(auth.path.parent, create=True) as fd:
+            with file_lock(fd, auth.path.name + ".lock", blocking=True):
+                _refresh_locked(auth, api, fd, observed, generation, only_if_needed)
+    except (ApiError, AuthError, NetworkError):
+        raise
+    except OSError:
+        raise AuthError("Could not safely renew credential file") from None
+    except Exception:
+        raise AuthError("Credential renewal failed") from None
+
+
+def _refresh_locked(auth, api, fd, observed, generation, only_if_needed):
+    try:
+        current = _load(fd, auth.path)
+    except FileNotFoundError:
+        current = auth
+    if (
+        current.user["idToken"] != observed
+        or current.generation != generation
+        or only_if_needed
+        and not needs_refresh(current)
+    ):
+        auth.user, auth.cookies = current.user, current.cookies
+        auth.saved_at, auth.generation = current.saved_at, current.generation
+        return
+
+    refreshed = api.refresh_token(current.user["idToken"], secrets.token_hex(16))
+    token = refreshed.get("idToken")
+    user = normalize_user(
+        {
+            "idToken": token,
+            "Credentials": api.sts_credentials(token) if token else {},
+            "token_timeStamp": id_token_expiry_ms(token),
+        }
+    )
+    cookies = normalize_cookies(current.cookies)
+    for cookie in cookies:
+        old = _cookie_json([cookie], USER_COOKIE)
+        if old is not None:
+            updated = json.dumps({**old, **user}, separators=(",", ":"))
+            if not cookie["value"].startswith("{"):
+                from urllib.parse import quote
+
+                updated = quote(updated, safe="")
+            cookie["value"] = updated
+    replacement = Auth(auth.path, user, cookies, auth.bucket)
+    replacement._save(fd)
+    auth.user, auth.cookies = user, cookies
+    auth.saved_at, auth.generation = replacement.saved_at, replacement.generation

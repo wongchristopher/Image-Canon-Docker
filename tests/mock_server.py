@@ -18,7 +18,7 @@ ITEMS_TEMPLATE = [
         "imgInfo": {
             "contentId": "img-001",
             "extName": "JPG",
-            "contentLength": 17,
+            "contentLength": 19,
             "originalExists": True,
             "shootingTime": "2026-12-01T10:00:00Z",
             "links": {
@@ -45,7 +45,7 @@ ITEMS_TEMPLATE = [
         "imgInfo": {
             "contentId": "img-003",
             "extName": "MP4",
-            "contentLength": 20,
+            "contentLength": 24,
             "originalExists": True,
             "shootingTime": "2026-12-03T09:15:00Z",
             "links": {
@@ -61,7 +61,7 @@ ITEMS_TEMPLATE = [
         "sourceDevice": "CAM_004",
         "datePath": "20261204/14",
         "extName": "JPG",
-        "contentLength": 22,
+        "contentLength": 24,
         "originalExists": True,
         "shootingTime": "2026-12-04T14:00:00Z",
         "links": {
@@ -72,15 +72,15 @@ ITEMS_TEMPLATE = [
 ]
 
 FILE_BYTES = {
-    "img-001.jpg": b"\xff\xd8\xff\xe0" + b"original-jpeg",
-    "img-001-preview.jpg": b"\xff\xd8\xff\xe0" + b"preview-jpeg",
-    "img-001-thumb.jpg": b"\xff\xd8\xff\xe0" + b"thumb-jpeg",
-    "img-002-preview.jpg": b"\xff\xd8\xff\xe0" + b"preview-cr3",
-    "img-002-thumb.jpg": b"\xff\xd8\xff\xe0" + b"thumb-cr3",
-    "img-003.mp4": b"\x00\x00\x00\x18ftyp" + b"original-mp4",
-    "img-003-preview.mp4": b"\x00\x00\x00\x18ftyp" + b"preview-mp4",
-    "img-004.jpg": b"\xff\xd8\xff\xe0" + b"original-flat-jpeg",
-    "img-004-preview.jpg": b"\xff\xd8\xff\xe0" + b"preview-flat-jpeg",
+    "img-001.jpg": b"\xff\xd8\xff\xe0" + b"original-jpeg\xff\xd9",
+    "img-001-preview.jpg": b"\xff\xd8\xff\xe0" + b"preview-jpeg\xff\xd9",
+    "img-001-thumb.jpg": b"\xff\xd8\xff\xe0" + b"thumb-jpeg\xff\xd9",
+    "img-002-preview.jpg": b"\xff\xd8\xff\xe0" + b"preview-cr3\xff\xd9",
+    "img-002-thumb.jpg": b"\xff\xd8\xff\xe0" + b"thumb-cr3\xff\xd9",
+    "img-003.mp4": b"\x00\x00\x00\x18ftypisom" + b"original-mp4",
+    "img-003-preview.mp4": b"\x00\x00\x00\x18ftypisom" + b"preview-mp4",
+    "img-004.jpg": b"\xff\xd8\xff\xe0" + b"original-flat-jpeg\xff\xd9",
+    "img-004-preview.jpg": b"\xff\xd8\xff\xe0" + b"preview-flat-jpeg\xff\xd9",
 }
 
 
@@ -102,6 +102,7 @@ class MockServer:
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self.base_url = ""
+        self.overrides = {}
 
     def start(self) -> "MockServer":
         server = self
@@ -137,6 +138,9 @@ class MockServer:
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 self._record("GET", parsed.path, self.headers, "")
+                if parsed.path in server.overrides:
+                    server.overrides[parsed.path](self)
+                    return
                 if parsed.path == "/getBucketInfo":
                     # The real bucket is in us-east-1; its region code is "2".
                     # The API Gateway itself remains in eu-west-1.
@@ -166,6 +170,9 @@ class MockServer:
                     body = {}
                 self._record("POST", parsed.path, self.headers, body)
 
+                if parsed.path in server.overrides:
+                    server.overrides[parsed.path](self)
+                    return
                 if parsed.path == "/refreshTokenWeb":
                     server.refresh_count += 1
                     self._send_json(

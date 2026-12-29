@@ -1,18 +1,9 @@
 #!/usr/bin/env bash
-# Log in on a Linux host with a normal headed browser (no container/X11 needed).
+# Run from a trusted Linux or macOS desktop session.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-
+cd -P "$(dirname "$0")/.."
+umask 077
 python3 -m venv .venv
-# shellcheck disable=SC1091
-. .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements-login.txt
-python -m pip install -e .
-python -m playwright install chromium
-
-mkdir -p config
-python -m image_canon login --auth-file config/auth.json
-chmod 600 config/auth.json
-
-echo "Saved config/auth.json. Copy it to the Linux device and keep it private."
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-login.txt
+.venv/bin/python -m playwright install chromium
+exec .venv/bin/python -m image_canon login --auth-file "$PWD/config/auth.json" "$@"

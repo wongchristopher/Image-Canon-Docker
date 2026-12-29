@@ -4,10 +4,10 @@ import time
 from pathlib import Path
 
 import pytest
+from mock_server import MockServer, _jwt
 
 from image_canon.api import ImageCanonClient
 from image_canon.auth import Auth, AuthError
-from mock_server import MockServer, _jwt
 
 
 def _auth(path: Path) -> Auth:
@@ -33,7 +33,7 @@ def test_get_file_list_uses_bucket_region_from_get_bucket_info(tmp_path: Path):
     server = MockServer().start()
     try:
         auth = _auth(tmp_path / "auth.json")
-        api = ImageCanonClient(auth, api_base=server.base_url)
+        api = ImageCanonClient(auth, mock_origin=server.base_url)
 
         items, _ = api.get_file_list(limit=2)
         assert len(items) == 2
@@ -53,28 +53,8 @@ def test_get_file_list_uses_bucket_region_from_get_bucket_info(tmp_path: Path):
         server.stop()
 
 
-class _FakeResponse:
-    def __init__(self, status_code: int, text: str = "") -> None:
-        self.status_code = status_code
-        self.text = text
-        self.headers = {}
-
-
-class _FakeSession:
-    def __init__(self) -> None:
-        self.cookies: dict[str, str] = {}
-
-    def request(self, **kwargs):
-        return _FakeResponse(423)
-
-
-def test_423_is_treated_as_stale_token(tmp_path: Path):
-    auth = _auth(tmp_path / "auth.json")
-    api = ImageCanonClient(
-        auth,
-        api_base="https://api.example.test",
-        session=_FakeSession(),
-    )
-
-    with pytest.raises(AuthError):
+def test_423_is_treated_as_stale_token(tmp_path, monkeypatch):
+    api = ImageCanonClient(_auth(tmp_path / "auth.json"))
+    monkeypatch.setattr(api.transport, "response_bytes", lambda *a, **k: (423, b"secret"))
+    with pytest.raises(AuthError, match="423"):
         api._signed_request("GET", "getBucketInfo")

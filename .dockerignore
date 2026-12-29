@@ -5,8 +5,7 @@ __pycache__/
 venv/
 .env
 auth.env
-config/auth.json
-config/auth.local.json
+config/
 downloads/
 .pytest_cache/
 .mypy_cache/

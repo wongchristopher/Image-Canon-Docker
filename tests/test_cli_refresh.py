@@ -5,9 +5,9 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from image_canon import cli
-from image_canon.auth import Auth, _cookie_json, id_token_expiry_ms
 from mock_server import _jwt
+
+from image_canon.auth import Auth, _cookie_json, id_token_expiry_ms, refresh_session
 
 
 def _auth(path: Path) -> Auth:
@@ -47,14 +47,15 @@ def test_refresh_if_needed_refreshes_expired_token(tmp_path: Path):
 
     auth.user["idToken"] = _jwt(-60)
     old_token = auth.user["idToken"]
-    auth.cookies["ihub.user.v0"] = urllib.parse.quote(
-        json.dumps(
-            {"idToken": old_token, "Credentials": auth.user["Credentials"]},
-            separators=(",", ":"),
+    auth.cookies = [{
+        "name": "ihub.user.v0", "domain": ".ihub.image.canon",
+        "path": "/", "expires": -1, "secure": True, "httpOnly": True,
+        "sameSite": "Strict", "value": urllib.parse.quote(
+            json.dumps({"idToken": old_token, "Credentials": auth.user["Credentials"]}),
+            safe="",
         ),
-        safe="",
-    )
-    cli._refresh_if_needed(auth, FakeApi())
+    }]
+    refresh_session(auth, FakeApi(), only_if_needed=True)
 
     cookie = _cookie_json(auth.cookies, "ihub.user.v0")
     assert cookie is not None

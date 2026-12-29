@@ -1,37 +1,36 @@
-"""Download new image.canon items to disk.
-
-Listings may contain direct links or flat items. This module pages through the
-listing, skips content already present in the local manifest, and downloads the
-original when available, falling back to the best preview. When an item has no
-download link, it asks the API client to presign an S3 URL from the bucket info
-and temporary credentials.
-"""
+"""Synchronize original media using validated, atomic downloads."""
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
-import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
-from datetime import datetime, timezone
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
-import requests
-
-from .api import ApiError, ImageCanonClient, redact_url
-from .auth import Auth, AuthError, refresh_session
+from .auth import AuthError
+from .filesystem import atomic_write, directory, file_lock, read_file, regular_file
+from .network import RateLimited
+from .transfer import (
+    STAGE_PATTERN,
+    DownloadError,
+    MediaTransfer,
+    digest_file,
+    matches_format,
+    positive_size,
+    utc_now,
+)
 
 log = logging.getLogger(__name__)
-
 MANIFEST_NAME = "manifest.json"
-CHUNK_SIZE = 64 * 1024
-MAX_CONCURRENCY = 8
-
-IMAGE_EXTENSIONS = {
+HEALTH_NAME = ".health.json"
+MAX_PAGES = 10000
+_EXTENSIONS = {
     ".jpg",
     ".jpeg",
     ".png",
@@ -42,423 +41,354 @@ IMAGE_EXTENSIONS = {
     ".hif",
     ".tif",
     ".tiff",
+    ".mov",
+    ".mp4",
+    ".crm",
+    ".mts",
+    ".m2ts",
+    ".avi",
 }
-VIDEO_EXTENSIONS = {".mov", ".mp4", ".crm", ".mts", ".m2ts", ".avi"}
-
-_EXT_MAP = {
-    "JPG": ".jpg",
-    "JPEG": ".jpg",
-    "CR2": ".cr2",
-    "CR3": ".cr3",
-    "HIF": ".hif",
-    "HEIC": ".heic",
-    "HEIF": ".heif",
-    "MOV": ".mov",
-    "MP4": ".mp4",
-    "CRM": ".crm",
-    "MTS": ".mts",
-    "M2TS": ".m2ts",
-    "AVI": ".avi",
-    "TIFF": ".tif",
-    "PNG": ".png",
-}
-
-
-class DownloadError(RuntimeError):
-    pass
+_ORIGINAL_SOURCES = {"original", "expand_original"}
 
 
 @dataclass
 class SyncSummary:
     listed: int = 0
     downloaded: int = 0
+    originals: int = 0
+    pending: int = 0
+    unavailable: int = 0
     skipped: int = 0
     failed: int = 0
+    would_download: int = 0
+    retry_after: float = 0
 
-    @property
-    def total(self) -> int:
-        return self.listed
+
+def load_manifest(root):
+    try:
+        data = json.loads(read_file(root, MANIFEST_NAME, limit=256 * 1024 * 1024))
+    except FileNotFoundError:
+        return {"version": 2, "last_sync": None, "originals": {}, "previews": {}}
+    except (OSError, ValueError, RecursionError):
+        raise DownloadError(
+            "Manifest unreadable. Preserve it and inspect before resuming"
+        ) from None
+    if not isinstance(data, dict):
+        raise DownloadError("Invalid manifest structure")
+    if data.get("version") == 1 and isinstance(data.get("files"), dict):
+        originals, previews = {}, {}
+        for content_id, entry in data["files"].items():
+            if not isinstance(entry, dict):
+                raise DownloadError("Invalid legacy manifest entry")
+            target = originals if entry.get("source") in _ORIGINAL_SOURCES else previews
+            target[content_id] = entry
+        # Older last_sync values also included failed passes.
+        return {
+            "version": 2,
+            "last_sync": None,
+            "originals": originals,
+            "previews": previews,
+        }
+    if data.get("version") != 2 or any(
+        not isinstance(data.get(key), dict)
+        or any(not isinstance(entry, dict) for entry in data[key].values())
+        for key in ("originals", "previews")
+    ):
+        raise DownloadError("Invalid manifest structure")
+    return data
+
+
+def _extension(img, url, preview):
+    if preview:
+        return ".jpg"
+    hint = "." + str(img.get("extName") or img.get("format") or "").lower().lstrip(".")
+    if hint in _EXTENSIONS:
+        return hint
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    return suffix if suffix in _EXTENSIONS else None
 
 
 class Downloader:
-    def __init__(
-        self,
-        auth: Auth,
-        api: ImageCanonClient,
-        download_dir: Path,
-        concurrency: int = 4,
-        dry_run: bool = False,
-    ) -> None:
+    def __init__(self, auth, api, download_dir, concurrency=4, dry_run=False):
         self.auth = auth
         self.api = api
         self.download_dir = Path(download_dir)
-        self.concurrency = max(1, min(concurrency, MAX_CONCURRENCY))
+        self.concurrency = max(1, min(concurrency, 8))
         self.dry_run = dry_run
-        self.download_dir.mkdir(parents=True, exist_ok=True)
-        self._manifest_lock = threading.RLock()
-        self._manifest: Dict[str, Any] = self._load_manifest()
+        self._guard = threading.Lock()
+        self._blocked_until = 0.0
+        self._media = MediaTransfer(api, self._rate_delay, self._defer)
+        self.last_summary = SyncSummary()
+        self.authenticated = False
 
-    # ------------------------------------------------------------- manifest
-    def _manifest_path(self) -> Path:
-        return self.download_dir / MANIFEST_NAME
+    def _rate_delay(self):
+        with self._guard:
+            return max(0, self._blocked_until - time.monotonic())
 
-    def _load_manifest(self) -> Dict[str, Any]:
-        path = self._manifest_path()
-        if not path.exists():
-            return {"version": 1, "last_sync": None, "files": {}}
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            files = data.get("files")
-            if not isinstance(files, dict):
-                raise ValueError("files is not an object")
-            data["files"] = files
-            return data
-        except Exception as exc:
-            backup = path.with_name(path.name + ".bad")
-            try:
-                os.replace(path, backup)
-                log.warning("Manifest was unreadable; moved to %s and starting fresh", backup)
-            except OSError:
-                log.warning("Manifest was unreadable and could not be backed up: %s", exc)
-            return {"version": 1, "last_sync": None, "files": {}}
+    def _defer(self, delay):
+        with self._guard:
+            self._blocked_until = max(self._blocked_until, time.monotonic() + delay)
 
-    def _save_manifest(self) -> None:
-        with self._manifest_lock:
-            self._manifest["last_sync"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-            path = self._manifest_path()
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(
-                json.dumps(self._manifest, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            os.replace(tmp, path)
-
-    def _record(self, content_id: str, entry: Dict[str, Any]) -> None:
-        with self._manifest_lock:
-            self._manifest.setdefault("files", {})[content_id] = entry
-            self._save_manifest()
-
-    def _is_done(self, content_id: str, expected_size: Optional[int] = None) -> bool:
-        with self._manifest_lock:
-            entry = self._manifest.get("files", {}).get(content_id)
+    def _is_done(self, root, entry, expected_size):
         if not entry:
             return False
-        path = self.download_dir / entry.get("filename", "")
-        if not path.is_file():
+        filename = entry.get("filename")
+        if not isinstance(filename, str):
             return False
-        recorded = int(entry.get("size") or 0)
-        if recorded <= 0:
+        path = Path(filename)
+        if path.is_absolute() or ".." in path.parts or len(path.parts) != 3:
             return False
-        # The manifest is authoritative.  The API's contentLength can refer to
-        # an original while we downloaded a preview, so ignore the argument
-        # here and trust the recorded size instead.
-        return path.stat().st_size == recorded
-
-    # --------------------------------------------------------------- helpers
-    @staticmethod
-    def _safe_component(value: str, fallback: str) -> str:
-        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value or "").strip("._")
-        cleaned = re.sub(r"_{2,}", "_", cleaned)
-        if not cleaned:
-            cleaned = fallback
-        return cleaned[:120]
-
-    @staticmethod
-    def _extension(img: Dict[str, Any], url: str) -> Optional[str]:
-        from urllib.parse import unquote, urlparse
-
-        path = urlparse(url).path
-        name = unquote(path.rsplit("/", 1)[-1])
-        suffix = Path(name).suffix.lower()
-        if suffix in IMAGE_EXTENSIONS or suffix in VIDEO_EXTENSIONS:
-            return suffix
-
-        raw_format = str(img.get("extName") or img.get("format") or "").upper()
-        candidate = _EXT_MAP.get(raw_format)
-        if candidate:
-            return candidate
-        if raw_format.endswith(".jpg") or raw_format.endswith(".jpeg"):
-            return ".jpg"
-        if raw_format.endswith(".heic"):
-            return ".heic"
-        return None
-
-    @staticmethod
-    def _shooting_time(img: Dict[str, Any]) -> Optional[datetime]:
-        value = img.get("shootingTime") or img.get("shooting_time") or img.get("createdTime")
-        if value is None:
-            return None
-        if isinstance(value, (int, float)):
-            number = float(value)
-            if number > 100_000_000_000:
-                number /= 1000.0
-            try:
-                return datetime.fromtimestamp(number, tz=timezone.utc)
-            except (OverflowError, OSError, ValueError):
-                return None
-        text = str(value).strip()
-        if not text:
-            return None
         try:
-            return datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
-            pass
+            with directory(path.parent, root=root) as parent:
+                with os.fdopen(regular_file(parent, path.name), "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if info.st_size != entry.get("size") or expected_size not in (
+                        None,
+                        info.st_size,
+                    ):
+                        return False
+                    if not matches_format(stream, path.suffix):
+                        return False
+                    if entry.get("sha256") and info.st_mtime_ns != entry.get(
+                        "mtime_ns"
+                    ):
+                        return digest_file(stream) == entry["sha256"]
+                    return True
+        except OSError:
+            return False
+
+    def _process(self, root, manifest, item_id, img):
+        result = SyncSummary()
         try:
-            number = float(text)
-            if number > 100_000_000_000:
-                number /= 1000.0
-            return datetime.fromtimestamp(number, tz=timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            return None
+            self._process_media(root, manifest, item_id, img, result)
+        except RateLimited as exc:
+            result.failed += 1
+            result.retry_after = exc.delay
+            log.warning("event=download_failed reason=rate_limited")
+        except OSError as exc:
+            result.failed += 1
+            reason = (
+                "disk_full"
+                if exc.errno in (errno.ENOSPC, errno.EDQUOT)
+                else "filesystem"
+            )
+            log.warning("event=download_failed reason=%s", reason)
+        except Exception:
+            result.failed += 1
+            log.warning("event=download_failed reason=invalid_or_unavailable_transfer")
+        return result
 
-    def _date_folder(self, img: Dict[str, Any]) -> str:
-        taken = self._shooting_time(img)
-        if taken is None:
-            taken = datetime.now(timezone.utc)
-        elif taken.tzinfo is None:
-            taken = taken.replace(tzinfo=timezone.utc)
-        return f"{taken.year:04d}/{taken.month:02d}"
-
-    @staticmethod
-    def _download_url(img: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    def _process_media(self, root, manifest, item_id, img, result):
         links = img.get("links") or {}
-        original = links.get("original")
-        download = links.get("download")
-        if img.get("originalExists") and original:
-            return original, "original"
-        if download:
-            return download, "download"
-        if original:
-            return original, "original"
-        thumbnail = links.get("largeThumbnail")
-        if thumbnail:
-            return thumbnail, "thumbnail"
-        return None, None
-
-    # ------------------------------------------------------------ downloading
-    def _download_to(self, url: str, dest: Path, expected_size: Optional[int]) -> int:
-        part = dest.with_name(dest.name + ".part")
-        pos = part.stat().st_size if part.exists() else 0
-        headers = {"Range": f"bytes={pos}-"} if pos else {}
-
-        try:
-            with requests.get(
-                url,
-                headers=headers,
-                stream=True,
-                timeout=(10, 120),
-                allow_redirects=True,
-            ) as response:
-                if pos and response.status_code == 416:
-                    part.unlink(missing_ok=True)
-                    return self._download_to(url, dest, expected_size)
-
-                if response.status_code == 200:
-                    pos = 0
-                    mode = "wb"
-                    total = self._content_length(response)
-                elif response.status_code == 206:
-                    mode = "ab"
-                    total = self._range_total(response)
-                else:
-                    raise DownloadError(
-                        f"HTTP {response.status_code} for {redact_url(url)}"
-                    )
-
-                content_type = (response.headers.get("Content-Type") or "").lower()
-                if "text/html" in content_type:
-                    raise DownloadError(f"Server returned HTML instead of a file: {redact_url(url)}")
-
-                with open(part, mode) as handle:
-                    for chunk in response.iter_content(CHUNK_SIZE):
-                        if chunk:
-                            handle.write(chunk)
-
-                actual = part.stat().st_size
-                if expected_size is not None and actual != expected_size:
-                    raise DownloadError(
-                        f"Incomplete download: {actual} of {expected_size} bytes"
-                    )
-                if total is not None and actual != total:
-                    raise DownloadError(
-                        f"Incomplete download: {actual} of {total} bytes"
-                    )
-                os.replace(part, dest)
-                return actual
-        except (requests.RequestException, OSError) as exc:
-            raise DownloadError(str(exc)) from exc
-
-    @staticmethod
-    def _content_length(response: requests.Response) -> Optional[int]:
-        value = response.headers.get("Content-Length")
-        try:
-            return int(value) if value is not None else None
-        except ValueError:
-            return None
-
-    @staticmethod
-    def _range_total(response: requests.Response) -> Optional[int]:
-        value = response.headers.get("Content-Range", "")
-        match = re.search(r"/(\d+)$", value)
-        try:
-            return int(match.group(1)) if match else None
-        except ValueError:
-            return None
-
-    # --------------------------------------------------------------- processing
-    def _process_item(self, item: Dict[str, Any]) -> str:
-        img = item.get("imgInfo") or item
-        content_id = str(
-            img.get("contentId")
-            or img.get("id")
-            or img.get("imageId")
-            or img.get("s3KeyId")
-            or item.get("contentId")
-            or item.get("imageId")
-            or ""
-        ).strip()
-        if not content_id:
-            log.warning(
-                "Skipping item without contentId: %s",
-                self._safe_component(str(item)[:120], "item"),
-            )
-            return "failed"
-
-        url, source = self._download_url(img)
-        presigned = False
-        if not url:
-            try:
-                url, source = self.api.get_download_url(item, source="original")
-                presigned = True
-            except Exception as exc:  # noqa: BLE001 - report and skip this item
-                log.warning("Could not create download link for %s: %s", content_id, exc)
-                return "failed"
-
-        expected_size = None
-        if not presigned and source == "original":
-            raw_size = img.get("contentLength") or img.get("size")
-            try:
-                expected_size = int(raw_size) if raw_size is not None else None
-            except (TypeError, ValueError):
-                expected_size = None
-
-        if self._is_done(content_id, expected_size):
-            return "skipped"
-
-        if self.dry_run:
-            log.info(
-                "would download %s (%s) from %s",
-                content_id,
-                source or "unknown",
-                redact_url(url),
-            )
-            return "would-download"
-
-        extension = self._extension(img, url)
-        if not extension:
-            log.warning("Could not determine file extension for %s", content_id)
-            return "failed"
-
-        filename = f"{self._date_folder(img)}/{self._safe_component(content_id, 'item')}{extension}"
-        dest = self.download_dir / filename
-        dest.parent.mkdir(parents=True, exist_ok=True)
-
-        try:
-            size = self._download_to(url, dest, expected_size)
-        except AuthError:
-            raise
-        except DownloadError as exc:
-            log.warning("Download failed for %s: %s", content_id, exc)
-            return "failed"
-
-        self._record(
-            content_id,
-            {
-                "filename": filename,
-                "size": size,
-                "source": source or "unknown",
-                "downloaded_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-            },
+        original_exists = img.get("originalExists")
+        expected = img.get("contentLength", img.get("size"))
+        expected_size = (
+            positive_size(expected)
+            if expected is not None and original_exists not in (False, 0)
+            else None
         )
-        log.info("downloaded %s (%s, %s bytes)", filename, source or "unknown", size)
-        return "downloaded"
+        if self._is_done(root, manifest["originals"].get(item_id), expected_size):
+            result.skipped += 1
+            return
 
-    def _download_batch(self, items: List[Dict[str, Any]]) -> SyncSummary:
-        summary = SyncSummary(listed=len(items))
-        results: List[str] = []
+        result.pending = 1
+        original = (
+            links.get("original")
+            if original_exists is not False and original_exists != 0
+            else None
+        )
+        if not original and original_exists not in (False, 0) and not links:
+            zone = self.api._download_zone(img)
+            if zone in _ORIGINAL_SOURCES:
+                original, _ = self.api.get_download_url(img, source=zone)
+        unavailable = original_exists in (False, 0)
+        if original:
+            if self._retrieve(
+                root,
+                manifest["originals"],
+                item_id,
+                img,
+                original,
+                False,
+                expected_size,
+            ):
+                if self.dry_run:
+                    result.would_download += 1
+                else:
+                    result.pending = 0
+                    result.originals += 1
+                    result.downloaded += 1
+                return
+            unavailable = True
+        if unavailable:
+            result.unavailable += 1
+            log.info("event=original_unavailable")
 
-        if self.concurrency == 1 or len(items) == 1:
-            for item in items:
-                results.append(self._process_item(item))
-        else:
-            with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-                futures = {executor.submit(self._process_item, item): item for item in items}
-                for future in as_completed(futures):
-                    try:
-                        results.append(future.result())
-                    except AuthError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - keep other downloads going
-                        log.exception("Unexpected error: %s", exc)
-                        results.append("failed")
+    def _retrieve(self, root, entries, item_id, img, url, preview, expected):
+        self.api.transport.validate(url, "storage", self.api.storage_buckets())
+        extension = _extension(img, url, preview)
+        if not extension:
+            raise DownloadError("Unsupported media extension")
+        if self.dry_run:
+            return True
+        entry = self._media.store(root, item_id, img, url, extension, preview, expected)
+        if entry is None:
+            return False
+        with self._guard:
+            entries[item_id] = entry
+        return True
 
-        for result in results:
-            if result == "downloaded":
-                summary.downloaded += 1
-            elif result == "skipped":
-                summary.skipped += 1
-            elif result == "failed":
-                summary.failed += 1
-            elif result == "would-download":
-                summary.downloaded += 1
+    def _list(self, cursor, can_refresh):
+        token = self.auth.user["idToken"]
+        generation = self.auth.generation
+        try:
+            return self.api.get_file_list(cursor=cursor)
+        except AuthError:
+            if not can_refresh:
+                raise
+            self.api.ensure_fresh(rejected_token=token, rejected_generation=generation)
+            return self.api.get_file_list(cursor=cursor)
+
+    def _sync_locked(self, root, max_items):
+        summary = self.last_summary
+        manifest = (
+            load_manifest(root)
+            if root is not None
+            else {
+                "version": 2,
+                "originals": {},
+                "previews": {},
+            }
+        )
+        if not self.dry_run:
+            for name in os.listdir(root):
+                if STAGE_PATTERN.fullmatch(name):
+                    os.unlink(name, dir_fd=root)
+        self.authenticated = False
+        if not self.dry_run:
+            self.api.ensure_fresh()
+        cursor = None
+        seen = set()
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            for _ in range(MAX_PAGES):
+                if self._rate_delay():
+                    raise RateLimited(self._rate_delay())
+                items, next_cursor = self._list(cursor, can_refresh=not self.dry_run)
+                self.authenticated = True
+                remaining = (
+                    max_items - summary.listed if max_items is not None else len(items)
+                )
+                batch = []
+                for item in items[:remaining]:
+                    summary.listed += 1
+                    img = (
+                        (item.get("imgInfo") or item)
+                        if isinstance(item, dict)
+                        else None
+                    )
+                    if not isinstance(img, dict):
+                        summary.failed += 1
+                        continue
+                    item_id = next(
+                        (
+                            str(img[key]).strip()
+                            for key in ("contentId", "id", "imageId", "s3KeyId")
+                            if isinstance(img.get(key), (str, int))
+                            and str(img[key]).strip()
+                        ),
+                        "",
+                    )
+                    if not item_id:
+                        summary.failed += 1
+                    elif item_id not in seen:
+                        seen.add(item_id)
+                        batch.append(
+                            pool.submit(self._process, root, manifest, item_id, img)
+                        )
+                    else:
+                        summary.skipped += 1
+                for future in batch:
+                    result = asdict(future.result())
+                    summary.retry_after = max(
+                        summary.retry_after, result.pop("retry_after")
+                    )
+                    for key, value in result.items():
+                        setattr(summary, key, getattr(summary, key) + value)
+                if not self.dry_run and any(
+                    future.result().downloaded for future in batch
+                ):
+                    atomic_write(root, MANIFEST_NAME, json.dumps(manifest).encode())
+                cursor = next_cursor
+                if (
+                    summary.retry_after
+                    or cursor is None
+                    or max_items is not None
+                    and summary.listed >= max_items
+                ):
+                    break
+            else:
+                raise DownloadError("Listing exceeded pagination safety limit")
+        if not self.dry_run and not summary.failed and max_items is None:
+            manifest["last_sync"] = utc_now()
+            atomic_write(root, MANIFEST_NAME, json.dumps(manifest).encode())
         return summary
 
-    def _sync_once_inner(self, max_items: Optional[int]) -> SyncSummary:
-        total = SyncSummary()
-        cursor: Optional[Any] = None
-        seen = 0
+    def _write_health(self, root, success, auth_status):
+        disk = os.fstatvfs(root)
+        manifest = load_manifest(root)
+        payload = {
+            "last_successful_sync": manifest.get("last_sync"),
+            "checked_at": int(time.time()),
+            "success": success,
+            "authentication": auth_status,
+            "available_disk_bytes": disk.f_bavail * disk.f_frsize,
+            "originals_total": len(manifest["originals"]),
+            **asdict(self.last_summary),
+        }
+        atomic_write(root, HEALTH_NAME, json.dumps(payload).encode())
 
-        while True:
+    def _run_locked(self, root, max_items):
+        success = False
+        auth_status = "unknown"
+        try:
             try:
-                items, cursor = self.api.get_file_list(cursor=cursor, limit=100)
-            except AuthError:
-                refresh_session(self.auth, self.api)
-                items, cursor = self.api.get_file_list(cursor=None, limit=100)
-
-            if not items:
-                break
-
-            if max_items is not None:
-                remaining = max(0, max_items - seen)
-                if remaining == 0:
-                    break
-                items = items[:remaining]
-
-            seen += len(items)
-            total.listed += len(items)
-            batch = self._download_batch(items)
-            total.downloaded += batch.downloaded
-            total.skipped += batch.skipped
-            total.failed += batch.failed
-
-            if max_items is not None and seen >= max_items:
-                break
-            if cursor is None:
-                break
-
-        self._manifest["last_sync"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        self._save_manifest()
-        return total
-
-    def sync_once(self, max_items: Optional[int] = None) -> SyncSummary:
-        """Sync once, refreshing auth once and retrying the run if needed."""
-
-        for attempt in range(2):
+                result = self._sync_locked(root, max_items)
+            except RateLimited as exc:
+                self.last_summary.failed += 1
+                self.last_summary.retry_after = exc.delay
+                self._defer(exc.delay)
+                result = self.last_summary
+            success = not result.failed and max_items is None
+            return result
+        except AuthError:
+            self.authenticated = False
+            auth_status = "reauthentication_required"
+            self.last_summary.failed += 1
+            raise
+        except Exception:
+            self.last_summary.failed += 1
+            raise
+        finally:
+            if self.authenticated:
+                auth_status = "authenticated"
             try:
-                return self._sync_once_inner(max_items)
-            except AuthError:
-                if attempt == 1:
-                    raise
-                log.warning("Authentication failed; refreshing token and retrying")
-                refresh_session(self.auth, self.api)
-        raise AssertionError("unreachable")
+                self._write_health(root, success, auth_status)
+            except (OSError, DownloadError):
+                log.warning("event=health_write_failed")
+
+    def sync_once(self, max_items=None):
+        self.last_summary = SyncSummary()
+        if self.dry_run:
+            try:
+                with directory(self.download_dir) as root:
+                    return self._sync_locked(root, max_items)
+            except FileNotFoundError:
+                return self._sync_locked(None, max_items)
+        try:
+            with directory(self.download_dir, create=True) as root:
+                with file_lock(root, ".sync.lock"):
+                    return self._run_locked(root, max_items)
+        except BlockingIOError:
+            raise DownloadError(
+                "Another synchronization holds the download directory lock"
+            ) from None

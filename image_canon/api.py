@@ -9,48 +9,22 @@ with the temporary credentials.
 
 from __future__ import annotations
 
-import boto3
 import json
-import logging
-import time
+import re
 import urllib.parse
-import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
+import boto3
 from botocore.config import Config
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
-from .auth import Auth, AuthError, refresh_session
+from .auth import Auth, AuthError, refresh_cookie_header, refresh_session
+from .network import API_HOST, STS_HOST, Transport
 
-log = logging.getLogger("image_canon.api")
-
-REDACTED_HEADERS = {
-    "authorization",
-    "cookie",
-    "set-cookie",
-    "userid",
-    "x-amz-security-token",
-    "x-amz-credential",
-    "x-amz-signature",
-}
-
-
-def _redact_headers(headers: Dict[str, str]) -> Dict[str, str]:
-    """Return a copy with credential headers replaced by length markers."""
-
-    redacted: Dict[str, str] = {}
-    for key, value in headers.items():
-        if key.lower() in REDACTED_HEADERS:
-            redacted[key] = f"<redacted len={len(str(value))}>"
-        else:
-            redacted[key] = value
-    return redacted
-
-API_BASE = "https://prd-fe-api.ihub.image.canon"
+API_BASE = f"https://{API_HOST}"
 STS_REGION = "eu-west-1"
-STS_ROLE_ARN = (
-    "arn:aws:iam::059254622703:role/ihub-prd-role-frontend-client"
-)
+STS_ROLE_ARN = "arn:aws:iam::059254622703:role/ihub-prd-role-frontend-client"
 IHC_CLIENT = "web_2.2"
 DEFAULT_REGION = "eu-west-1"
 
@@ -66,28 +40,24 @@ def sts_credentials(id_token: str, timeout: int = 30) -> Dict[str, Any]:
         "RoleArn": STS_ROLE_ARN,
         "WebIdentityToken": id_token,
     }
-    response = requests.get(
-        f"https://sts.{STS_REGION}.amazonaws.com/",
-        params=params,
+    status, raw = Transport().response_bytes(
+        "POST",
+        f"https://{STS_HOST}/",
+        "sts",
         timeout=timeout,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        body=urllib.parse.urlencode(params),
     )
-    if response.status_code != 200:
-        raise AuthError(
-            f"STS returned HTTP {response.status_code}: {response.text[:300]}"
-        )
-
+    if status in (400, 401, 403):
+        raise AuthError("AWS rejected the Canon session. Run interactive login")
+    if status != 200:
+        raise ApiError(f"STS returned HTTP {status}")
     try:
-        root = ET.fromstring(response.content)
-    except ET.ParseError as exc:
-        raise AuthError(f"Could not parse STS response: {exc}") from exc
+        root = ET.fromstring(raw)
+    except (ET.ParseError, DefusedXmlException):
+        raise ApiError("Invalid STS response") from None
 
     ns = {"s": "https://sts.amazonaws.com/doc/2011-06-15/"}
-    error = root.find(".//s:Error", ns)
-    if error is not None:
-        code = error.findtext("s:Code", default="unknown", namespaces=ns)
-        message = error.findtext("s:Message", default="", namespaces=ns)
-        raise AuthError(f"STS error: {code}: {message}")
-
     credentials = root.find(".//s:Credentials", ns)
     if credentials is None:
         raise AuthError("STS response did not contain credentials")
@@ -116,73 +86,73 @@ class ImageCanonClient:
     def __init__(
         self,
         auth: Auth,
-        api_base: str | None = None,
+        *,
+        mock_origin: str | None = None,
         timeout: int = 30,
-        session: requests.Session | None = None,
-        debug: bool = False,
     ) -> None:
         self.auth = auth
-        self.api_base = (api_base or API_BASE).rstrip("/")
+        self.api_base = mock_origin or API_BASE
+        self.transport = Transport(mock_origin)
+        if mock_origin and not auth.user["Credentials"]["AccessKeyId"].startswith(
+            "dummy-"
+        ):
+            raise AuthError("Mock mode requires synthetic credentials")
         self.timeout = timeout
-        self.debug = debug
         self.region_code: Optional[str] = None
         self.bucket_region: Optional[str] = (auth.bucket or {}).get("region")
-        self.session = session or requests.Session()
-        self.session.cookies.update(auth.cookies or {})
 
-    # ------------------------------------------------------------------ auth
     def refresh_token(self, id_token: str, nonce: str) -> Dict[str, Any]:
-        """Exchange the current ID token for a fresh one.
-
-        This endpoint is not SigV4-signed; it uses the ``userid`` header and
-        session cookies, just like the web app's refreshTokenWeb call.
-        """
-
-        body = {
-            "idToken": id_token,
-            "nonce": nonce,
-            "callFrom": "web",
-        }
-        raw = json_dumps(body)
+        body = json_dumps({"idToken": id_token, "nonce": nonce, "callFrom": "web"})
         headers = {
             "ihubclient": IHC_CLIENT,
             "Content-Type": "application/json",
             "userid": id_token,
         }
-        response = self.session.post(
-            f"{self.api_base}/refreshTokenWeb",
-            data=raw,
-            headers=headers,
-            timeout=self.timeout,
-        )
-        if response.status_code in (401, 403):
-            raise AuthError(f"Token refresh rejected (HTTP {response.status_code})")
-        if response.status_code >= 400:
-            raise ApiError(
-                f"Token refresh failed (HTTP {response.status_code}): "
-                f"{_short(response.text)}"
-            )
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise ApiError("Token refresh returned invalid JSON") from exc
-        if not isinstance(data, dict):
-            raise ApiError("Token refresh returned an unexpected response")
-        return data
+        cookie = refresh_cookie_header(self.auth)
+        if cookie and not self.transport.mock_origin:
+            headers["Cookie"] = cookie
+        return self._json_request("POST", "refreshTokenWeb", headers, body)
 
     def sts_credentials(self, id_token: str) -> Dict[str, Any]:
+        if self.transport.mock_origin:
+            return self.auth.user["Credentials"].copy()
         return sts_credentials(id_token)
 
-    def sync_auth_cookies(self, auth: Auth) -> None:
-        """Mirror the saved cookies into this client's requests session."""
+    def ensure_fresh(self, rejected_token=None, rejected_generation=None) -> None:
+        refresh_session(
+            self.auth,
+            self,
+            rejected_token=rejected_token,
+            rejected_generation=rejected_generation,
+            only_if_needed=rejected_token is None,
+        )
 
-        self.session.cookies.update(auth.cookies or {})
+    def _json_request(self, method, path, headers, body=None):
+        status, raw = self.transport.response_bytes(
+            method,
+            f"{self.api_base}/{path}",
+            "api",
+            headers=headers,
+            body=body,
+            timeout=self.timeout,
+        )
+        if status in (401, 403, 423):
+            raise AuthError(f"Service rejected the session (HTTP {status})")
+        if status != 200:
+            raise ApiError(f"API request failed (HTTP {status})")
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise ApiError("API returned invalid JSON") from None
+        if not isinstance(data, dict):
+            raise ApiError("API returned an unexpected response")
+        return data
 
-    def ensure_fresh(self, force: bool = False) -> None:
-        from .auth import needs_refresh
-
-        if force or needs_refresh(self.auth):
-            refresh_session(self.auth, self)
+    def storage_buckets(self):
+        for zone in ("original", "expand_original", "extra_large"):
+            info = self.auth.bucket.get(zone)
+            if isinstance(info, dict) and isinstance(info.get("bucket"), str):
+                yield info["bucket"]
 
     # --------------------------------------------------------------- signing
     def _signed_request(
@@ -229,87 +199,25 @@ class ImageCanonClient:
             signed_headers=signed_headers,
         )
 
-        last_error: Optional[str] = None
-        for attempt in range(4):
-            if self.debug:
-                log.debug(
-                    "API request %s %s headers=%s body=%s",
-                    method,
-                    url,
-                    _redact_headers(headers),
-                    raw_body[:2000],
-                )
-            try:
-                response = self.session.request(
-                    method=method,
-                    url=url,
-                    data=raw_body if body is not None else None,
-                    headers=headers,
-                    timeout=self.timeout,
-                )
-            except requests.RequestException as exc:
-                last_error = str(exc)
-                time.sleep(1 + attempt)
-                continue
-
-            if self.debug:
-                log.debug(
-                    "API response %s %s status=%s headers=%s body_len=%d body=%s",
-                    method,
-                    url,
-                    response.status_code,
-                    dict(response.headers),
-                    len(response.content),
-                    response.text[:1000] if response.status_code >= 400 else "",
-                )
-
-            if response.status_code in (401, 403):
-                raise AuthError(
-                    f"API request rejected (HTTP {response.status_code}); "
-                    "please log in again"
-                )
-            if response.status_code == 423:
-                # The web client treats a locked/stale session as refreshable
-                # rather than retrying the same expired credentials.
-                raise AuthError(
-                    "API request rejected (HTTP 423); token may be stale; refreshing"
-                )
-            if response.status_code == 429 or 500 <= response.status_code < 600:
-                last_error = f"HTTP {response.status_code}: {_short(response.text)}"
-                if response.status_code == 503 and attempt < 3:
-                    time.sleep(2 ** attempt)
-                    continue
-                time.sleep(1 + attempt)
-                continue
-
-            if response.status_code >= 400:
-                raise ApiError(
-                    f"API request failed (HTTP {response.status_code}): "
-                    f"{_short(response.text)}"
-                )
-
-            try:
-                return response.json()
-            except ValueError as exc:
-                raise ApiError(
-                    f"API returned non-JSON response: {_short(response.text)}"
-                ) from exc
-
-        raise ApiError(f"API request kept failing: {last_error}")
+        return self._json_request(
+            method, path, headers, raw_body if body is not None else None
+        )
 
     # ---------------------------------------------------------------- calls
     def get_bucket_info(self) -> Dict[str, Any]:
         data = self._signed_request("GET", "getBucketInfo")
-        region = (
-            data.get("region_code")
-            or (data.get("bucketInfo") or {}).get("region_code")
-        )
-        if not region:
-            raise ApiError(f"Could not determine bucket region from: {_short(data)}")
+        nested = data.get("bucketInfo")
+        if isinstance(nested, dict):
+            data = {**nested, **data}
+        region = data.get("region_code")
+        if not isinstance(region, (str, int)) or not re.fullmatch(
+            r"[a-zA-Z0-9-]{1,32}", str(region)
+        ):
+            raise ApiError("Could not determine bucket region")
         self.region_code = str(region)
         self.bucket_region = data.get("region") or self.bucket_region
         if isinstance(self.auth.bucket, dict):
-            self.auth.bucket.update(data)
+            self.auth.bucket = {**self.auth.bucket, **data}
         return data
 
     def ensure_bucket(self) -> None:
@@ -323,13 +231,22 @@ class ImageCanonClient:
         session_token = credentials.get("SessionToken")
         if not access_key or not secret_key:
             raise AuthError("Missing temporary AWS credentials; please log in again")
+        region = self.bucket_region or "us-east-1"
+        if not isinstance(region, str) or not re.fullmatch(
+            r"[a-z]{2}(?:-[a-z]+)+-\d+", region
+        ):
+            raise ApiError("Unsupported storage region")
         return boto3.client(
             "s3",
-            region_name=self.bucket_region or "us-east-1",
+            region_name=region,
             aws_access_key_id=access_key,
             aws_secret_access_key=secret_key,
             aws_session_token=session_token,
-            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "virtual"},
+                ignore_configured_endpoint_urls=True,
+            ),
         )
 
     def _download_zone(self, info: Dict[str, Any]) -> str:
@@ -367,7 +284,7 @@ class ImageCanonClient:
             )
         ext_name = str(info.get("extName") or "").strip()
         if not key_id or not ext_name:
-            raise ApiError(f"Cannot presign item without s3KeyId/extName: {_short(item)}")
+            raise ApiError("Cannot presign item without key and extension")
         zone = self._download_zone(info) if source == "original" else source
         # The web app uses the original extension for original/expand_original,
         # but the large preview key always uses its own "jpg" extension.
@@ -375,15 +292,22 @@ class ImageCanonClient:
         bucket_info = (self.auth.bucket or {}).get(zone) or {}
         bucket = bucket_info.get("bucket")
         keybase = bucket_info.get("keybase")
-        if not bucket or not keybase:
-            raise ApiError(f"Bucket zone {zone!r} is missing from getBucketInfo")
+        if (
+            not isinstance(bucket, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket)
+            or not keybase
+        ):
+            raise ApiError("Storage zone is missing from bucket information")
         key = f"{str(keybase).strip('/')}/{key_id}.{key_ext}"
-        client = self._s3_client()
-        url = client.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": bucket, "Key": key},
-            ExpiresIn=expires,
-        )
+        try:
+            client = self._s3_client()
+            url = client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": key},
+                ExpiresIn=expires,
+            )
+        except Exception:
+            raise ApiError("Could not sign storage URL") from None
         return url, zone
 
     def get_file_list(
@@ -407,7 +331,7 @@ class ImageCanonClient:
         self.ensure_bucket()
         data = self._signed_request("POST", "getFileList", body)
         if not isinstance(data, dict):
-            raise ApiError(f"Unexpected getFileList response: {_short(data)}")
+            raise ApiError("Unexpected listing response")
         items = data.get("Items")
         if items is None:
             items = data.get("items") or []
@@ -422,17 +346,3 @@ class ImageCanonClient:
 
 def json_dumps(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
-def _short(text: str, limit: int = 500) -> str:
-    text = " ".join(str(text).split())
-    return text[:limit] + ("..." if len(text) > limit else "")
-
-
-def redact_url(url: str) -> str:
-    """Hide query-string secrets (presigned URLs) in logs."""
-
-    if not url:
-        return ""
-    parsed = urllib.parse.urlsplit(url)
-    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))

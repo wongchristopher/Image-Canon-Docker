@@ -4,12 +4,11 @@ import json
 import time
 from pathlib import Path
 
-import pytest
+from mock_server import _jwt
 
 from image_canon.api import ImageCanonClient
 from image_canon.auth import Auth, refresh_session
 from image_canon.downloader import Downloader
-from mock_server import MockServer, _jwt
 
 
 def _auth(path: Path, exp_in_seconds: int = 3600) -> Auth:
@@ -29,52 +28,45 @@ def _auth(path: Path, exp_in_seconds: int = 3600) -> Auth:
     )
 
 
-@pytest.fixture()
-def server():
-    mock = MockServer().start()
-    try:
-        yield mock
-    finally:
-        mock.stop()
-
-
 def test_downloads_all_pages_and_dedupes(server, tmp_path: Path):
     auth = _auth(tmp_path / "auth.json")
-    api = ImageCanonClient(auth, api_base=server.base_url)
+    api = ImageCanonClient(auth, mock_origin=server.base_url)
     downloads = tmp_path / "downloads"
     downloader = Downloader(auth, api, downloads, concurrency=2)
 
     first = downloader.sync_once()
     assert first.listed == 4
-    assert first.downloaded == 4
+    assert first.downloaded == 3
+    assert first.pending == first.unavailable == 1
     assert first.failed == 0
 
-    assert (downloads / "2026/12/img-001.jpg").read_bytes().endswith(b"original-jpeg")
-    # No original for img-002, so the preview JPEG is used.
-    assert (downloads / "2026/12/img-002.jpg").read_bytes().endswith(b"preview-cr3")
+    assert (downloads / "2026/12/img-001.jpg").read_bytes().endswith(b"original-jpeg\xff\xd9")
+    assert not (downloads / "2026/12/img-002.jpg").exists()
     assert (downloads / "2026/12/img-003.mp4").read_bytes().endswith(b"original-mp4")
     # Flat real-world item: imageId/sourceDevice/datePath, no imgInfo wrapper.
     assert (downloads / "2026/12/img-004.jpg").read_bytes().endswith(
-        b"original-flat-jpeg"
+        b"original-flat-jpeg\xff\xd9"
     )
 
     manifest = json.loads((downloads / "manifest.json").read_text())
-    assert len(manifest["files"]) == 4
+    assert len(manifest["originals"]) == 3
 
     second = downloader.sync_once()
     assert second.listed == 4
     assert second.downloaded == 0
-    assert second.skipped == 4
+    assert second.skipped == 3
 
 
 def test_dry_run_downloads_nothing(server, tmp_path: Path):
     auth = _auth(tmp_path / "auth.json")
-    api = ImageCanonClient(auth, api_base=server.base_url)
+    api = ImageCanonClient(auth, mock_origin=server.base_url)
     downloads = tmp_path / "downloads"
     downloader = Downloader(auth, api, downloads, dry_run=True)
 
     summary = downloader.sync_once()
-    assert summary.downloaded == 4
+    assert summary.would_download == 3
+    assert summary.downloaded == 0
+    assert not downloads.exists()
     assert not (downloads / "2026/12/img-001.jpg").exists()
 
 

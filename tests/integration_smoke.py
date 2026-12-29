@@ -20,7 +20,7 @@ def run_once(base_url: str, auth_path: Path, downloads: Path) -> int:
         [
             "sync",
             "--once",
-            "--api-base",
+            "--test-mock-origin",
             base_url,
             "--auth-file",
             str(auth_path),
@@ -31,7 +31,7 @@ def run_once(base_url: str, auth_path: Path, downloads: Path) -> int:
 
 
 def main() -> int:
-    tmp = Path(tempfile.mkdtemp(prefix="image-canon-smoke-"))
+    tmp = Path(tempfile.mkdtemp(prefix="image-canon-smoke-")).resolve()
     auth_path = tmp / "auth.json"
     downloads = tmp / "downloads"
     auth_path.write_text(
@@ -55,13 +55,24 @@ def main() -> int:
         encoding="utf-8",
     )
 
+    auth_path.chmod(0o600)
     server = MockServer().start()
     try:
         assert run_once(server.base_url, auth_path, downloads) == 0
         assert run_once(server.base_url, auth_path, downloads) == 0
-        assert cli_main(
-            ["status", "--auth-file", str(auth_path), "--download-dir", str(downloads)]
-        ) == 0
+        assert (
+            cli_main(
+                [
+                    "status",
+                    "--healthcheck",
+                    "--auth-file",
+                    str(auth_path),
+                    "--download-dir",
+                    str(downloads),
+                ]
+            )
+            == 0
+        )
     finally:
         server.stop()
 
@@ -71,8 +82,12 @@ def main() -> int:
         if path.is_file()
     )
     assert "manifest.json" in files
-    media = [path for path in files if path != "manifest.json"]
-    assert len(media) == 4, media
+    media = [
+        path
+        for path in files
+        if not path.endswith(".json") and not path.startswith(".")
+    ]
+    assert len(media) == 3, media
     print("integration ok:", media)
     return 0
 

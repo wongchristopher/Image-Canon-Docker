@@ -3,9 +3,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+from mock_server import _jwt
+
 from image_canon.api import ImageCanonClient
 from image_canon.auth import Auth
-from mock_server import _jwt
 
 
 def _auth(path: Path) -> Auth:

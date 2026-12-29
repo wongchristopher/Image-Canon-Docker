@@ -6,9 +6,9 @@ import os
 import time
 
 import pytest
+from mock_server import _jwt
 
 from image_canon.auth import AuthError, load_auth
-from mock_server import _jwt
 
 
 def _payload() -> dict:
@@ -64,6 +64,8 @@ def test_existing_file_wins_over_env(tmp_path, monkeypatch):
     auth_path = tmp_path / "auth.json"
     original = _payload()["user"]["idToken"]
     auth_path.write_text(json.dumps(_payload()), encoding="utf-8")
+
+    auth_path.chmod(0o600)
 
     other = _payload()
     other["user"]["idToken"] = _jwt(120)

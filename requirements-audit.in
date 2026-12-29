@@ -1,0 +1,6 @@
+# Security tooling is installed into a separate Python 3.12 environment.
+pip-audit>=2.10,<3
+bandit>=1.9,<2
+ruff>=0.17,<1
+# Fix advisories reported for filelock 4.1.0 in the auditor environment.
+filelock>=4.3.0

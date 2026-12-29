@@ -1,323 +1,293 @@
-"""Command line interface for image-canon-docker."""
+"""Commands for interactive login, synchronization and local health reporting."""
 
 from __future__ import annotations
 
 import argparse
+import errno
+import json
 import logging
 import os
+import resource
 import signal
 import sys
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
 
-from .api import ImageCanonClient
-from .auth import AuthError, load_auth, needs_refresh, refresh_session
-from .downloader import Downloader, SyncSummary
+from .api import ApiError, ImageCanonClient
+from .auth import AuthError, load_auth, needs_refresh
+from .downloader import HEALTH_NAME, Downloader, DownloadError, load_manifest
+from .filesystem import directory, read_file
+from .network import NetworkError, RateLimited, Transport, retry_delay
 
 log = logging.getLogger("image_canon")
 
 
-def _default_auth_file() -> Path:
+def _default_auth_file():
     env = os.environ.get("AUTH_FILE") or os.environ.get("IMAGE_CANON_AUTH_FILE")
     if env:
         return Path(env).expanduser()
     local = Path.cwd() / "config" / "auth.json"
-    if local.exists():
+    if local.is_symlink() or local.exists():
         return local
     return Path.home() / ".config" / "image-canon-docker" / "auth.json"
 
 
-def _default_download_dir() -> Path:
-    env = os.environ.get("DOWNLOAD_DIR") or os.environ.get("IMAGE_CANON_DOWNLOAD_DIR")
-    if env:
-        return Path(env).expanduser()
-    return Path.cwd() / "downloads"
+def _event(event, *, level=logging.INFO, **fields):
+    log.log(level, json.dumps({"event": event, **fields}, separators=(",", ":")))
 
 
-def _print_summary(summary: SyncSummary) -> None:
-    log.info(
-        "listed=%d downloaded=%d skipped=%d failed=%d",
-        summary.listed,
-        summary.downloaded,
-        summary.skipped,
-        summary.failed,
-    )
+def _attempt(args):
+    downloader = None
+    try:
+        auth = load_auth(args.auth_file, migrate_env=not args.dry_run)
+        api = ImageCanonClient(auth, mock_origin=args.test_mock_origin)
+        downloader = Downloader(
+            auth,
+            api,
+            args.download_dir,
+            concurrency=args.concurrency,
+            dry_run=args.dry_run,
+        )
+        result = downloader.sync_once(args.max_items)
+        _event("sync_dry_run" if args.dry_run else "sync_pass", **asdict(result))
+        return (2 if result.failed else 0), result.retry_after
+    except AuthError:
+        _event(
+            "sync_failed",
+            level=logging.ERROR,
+            reason="interactive_reauthentication_required",
+        )
+        return 1, 0
+    except RateLimited as exc:
+        _event(
+            "sync_failed",
+            level=logging.WARNING,
+            reason="rate_limited",
+            retry_after=exc.delay,
+        )
+        return 2, exc.delay
+    except (ApiError, DownloadError, NetworkError) as exc:
+        # Exception text is excluded from the operational log, even when
+        # debugging. A dependency or caller can supply unexpected messages.
+        reason = {"ApiError": "api", "DownloadError": "sync_or_manifest"}.get(
+            type(exc).__name__, "network"
+        )
+        _event("sync_failed", level=logging.ERROR, reason=reason)
+        return 2, 0
+    except OSError as exc:
+        reason = (
+            "disk_full" if exc.errno in (errno.ENOSPC, errno.EDQUOT) else "filesystem"
+        )
+        _event("sync_failed", level=logging.ERROR, reason=reason)
+        return 2, 0
+    except Exception:
+        _event("sync_failed", level=logging.ERROR, reason="unexpected_error")
+        return 2, 0
+    finally:
+        if downloader and not args.dry_run:
+            _report_status(args, quiet=True)
 
 
-def _refresh_if_needed(auth, api) -> None:
-    if needs_refresh(auth):
-        log.info("ID token expired or near expiry; refreshing before syncing")
-        refresh_session(auth, api)
-
-
-def _run_once(args: argparse.Namespace) -> int:
-    auth = load_auth(args.auth_file)
-    api = ImageCanonClient(
-        auth,
-        api_base=args.api_base or os.environ.get("IMAGE_CANON_API_BASE"),
-        debug=args.verbose or os.environ.get("IMAGE_CANON_DEBUG") == "1",
-    )
-    _refresh_if_needed(auth, api)
-    downloader = Downloader(
-        auth,
-        api,
-        args.download_dir,
-        concurrency=args.concurrency,
-        dry_run=args.dry_run,
-    )
-    summary = downloader.sync_once(args.max_items)
-    _print_summary(summary)
-    return 0 if summary.failed == 0 else 2
-
-
-def _run_daemon(args: argparse.Namespace) -> int:
-    auth = load_auth(args.auth_file)
-    api = ImageCanonClient(
-        auth,
-        api_base=args.api_base or os.environ.get("IMAGE_CANON_API_BASE"),
-        debug=args.verbose or os.environ.get("IMAGE_CANON_DEBUG") == "1",
-    )
-    downloader = Downloader(
-        auth,
-        api,
-        args.download_dir,
-        concurrency=args.concurrency,
-        dry_run=args.dry_run,
-    )
-
-    _refresh_if_needed(auth, api)
-
+def _daemon(args):
     stop = threading.Event()
 
-    def _handle_stop(_signum, _frame) -> None:
+    def handle_stop(_signum, _frame):
         stop.set()
 
-    signal.signal(signal.SIGTERM, _handle_stop)
-    signal.signal(signal.SIGINT, _handle_stop)
-
-    log.info(
-        "Starting sync every %ss into %s (auth: %s)",
-        args.interval,
-        args.download_dir,
-        args.auth_file,
-    )
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
 
     failures = 0
     while not stop.is_set():
-        try:
-            summary = downloader.sync_once(args.max_items)
-            _print_summary(summary)
-            failures = 0
-        except AuthError as exc:
-            log.error("Authentication failed: %s", exc)
-            log.error("Run the login command again, then restart the container.")
-            return 1
-        except Exception as exc:  # noqa: BLE001 - keep the daemon alive
+        result, server_delay = _attempt(args)
+        if result:
             failures += 1
-            log.exception("Sync failed (%d/%d): %s", failures, 5, exc)
-            if failures >= 5:
-                log.error("Too many consecutive failures; exiting")
-                return 1
-
-        if stop.wait(args.interval):
-            break
-
-    log.info("Stopped")
-    return 0
-
-
-def _run_status(args: argparse.Namespace) -> int:
-    from .auth import id_token_expiry_ms, jwt_payload
-
-    try:
-        auth = load_auth(args.auth_file)
-    except AuthError as exc:
-        print(f"Auth error: {exc}")
-        return 1
-
-    print(f"Auth file: {args.auth_file}")
-    try:
-        payload = jwt_payload(auth.user["idToken"])
-        sub = payload.get("sub", "unknown")
-        expiry = id_token_expiry_ms(auth.user["idToken"])
-        if expiry:
-            print(f"Account: {sub}")
-            print(
-                "ID token expires: "
-                + time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(expiry / 1000))
-            )
+            delay = max(retry_delay(failures), server_delay, 60 if result == 1 else 0)
         else:
-            print(f"Account: {sub}")
-            print("ID token expiry: unknown")
-    except AuthError:
-        print("ID token: unreadable")
-
-    manifest_path = Path(args.download_dir) / "manifest.json"
-    if manifest_path.exists():
-        try:
-            import json
-
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            files = data.get("files") or {}
-            total = sum(int(entry.get("size") or 0) for entry in files.values())
-            print(f"Downloaded files: {len(files)}")
-            print(f"Download size: {_human_bytes(total)}")
-            print(f"Last sync: {data.get('last_sync') or 'never'}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"Manifest: could not read ({exc})")
-    else:
-        print("Downloaded files: 0 (no manifest yet)")
-
-    print(f"Download directory: {args.download_dir}")
+            failures = 0
+            delay = args.interval
+        # Split potentially very long Retry-After into interruptible waits.
+        deadline = time.monotonic() + min(delay, 10**12)
+        while not stop.is_set() and time.monotonic() < deadline:
+            stop.wait(min(60, max(0, deadline - time.monotonic())))
     return 0
 
 
-def _human_bytes(value: int) -> str:
-    units = ["B", "KiB", "MiB", "GiB", "TiB"]
-    size = float(value)
-    for unit in units:
-        if size < 1024 or unit == units[-1]:
-            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
-        size /= 1024
-    return f"{value} B"
+def _report_status(args, *, quiet=False):
+    local_auth = "credentials_present"
+    try:
+        if needs_refresh(load_auth(args.auth_file, migrate_env=False)):
+            local_auth = "refresh_due"
+    except AuthError:
+        local_auth = "credentials_missing_or_invalid"
+    payload = {
+        "authentication": local_auth,
+        "last_successful_sync": None,
+        "success": False,
+        "available_disk_bytes": None,
+        "originals_total": None,
+        "pending": None,
+        "failed": None,
+    }
+    try:
+        with directory(args.download_dir) as root:
+            disk = os.fstatvfs(root)
+            try:
+                health = json.loads(read_file(root, HEALTH_NAME))
+            except FileNotFoundError:
+                health = {}
+            if not isinstance(health, dict):
+                raise ValueError
+            manifest = load_manifest(root)
+            for key in (
+                "pending",
+                "unavailable",
+                "failed",
+                "checked_at",
+                "retry_after",
+            ):
+                value = health.get(key)
+                if type(value) in (int, float):
+                    payload[key] = value
+            last = manifest.get("last_sync")
+            if isinstance(last, str):
+                from datetime import datetime
+
+                payload["last_successful_sync"] = datetime.fromisoformat(
+                    last
+                ).isoformat()
+            payload["available_disk_bytes"] = disk.f_bavail * disk.f_frsize
+            payload["originals_total"] = len(manifest["originals"])
+            if (
+                local_auth != "credentials_missing_or_invalid"
+                and health.get("authentication") == "reauthentication_required"
+            ):
+                payload["authentication"] = "reauthentication_required"
+            if (
+                local_auth == "credentials_present"
+                and health.get("authentication") == "authenticated"
+            ):
+                payload["authentication"] = "authenticated"
+            payload["success"] = health.get("success") is True
+    except FileNotFoundError:
+        pass
+    except (OSError, DownloadError, ValueError, TypeError, AttributeError):
+        payload["success"] = False
+        payload["status_error"] = "local_state_unreadable"
+    if quiet:
+        _event("health", **payload)
+    else:
+        print(json.dumps(payload, separators=(",", ":")))
+    if getattr(args, "healthcheck", False):
+        age = time.time() - payload.get("checked_at", 0)
+        return int(
+            not (
+                payload["success"]
+                and 0 <= age < args.max_age
+                and payload["authentication"]
+                not in ("credentials_missing_or_invalid", "reauthentication_required")
+                and (payload["available_disk_bytes"] or 0) > 0
+            )
+        )
+    return int(
+        "status_error" in payload or local_auth == "credentials_missing_or_invalid"
+    )
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="image-canon-sync",
-        description="Automatically download image.canon media to local disk",
-    )
-    parser.add_argument(
-        "--auth-file",
-        type=Path,
-        default=None,
-        help="Auth JSON path (default: $AUTH_FILE, ./config/auth.json, or ~/.config/image-canon-docker/auth.json)",
-    )
-    parser.add_argument(
-        "--download-dir",
-        type=Path,
-        default=None,
-        help="Directory for downloaded files (default: $DOWNLOAD_DIR or ./downloads)",
-    )
-    parser.add_argument("--api-base", default=None, help="Override API base URL (testing)")
-    parser.add_argument("--verbose", action="store_true", help="Verbose logging")
+def _positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
 
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="image-canon-sync")
+    parser.add_argument("--auth-file", type=Path, default=None)
+    parser.add_argument("--download-dir", type=Path, default=None)
+    parser.add_argument("--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
-
-    sync = sub.add_parser("sync", help="Download new items once or continuously")
-    sync.add_argument("--auth-file", type=Path, default=None)
-    sync.add_argument("--download-dir", type=Path, default=None)
-    sync.add_argument("--api-base", default=None)
-    sync.add_argument("--verbose", action="store_true")
-    sync.add_argument("--once", action="store_true", help="Run one pass and exit")
-    sync.add_argument(
-        "--interval",
-        type=int,
-        default=int(os.environ.get("SYNC_INTERVAL_SECONDS", "3600")),
-        help="Seconds between passes in daemon mode (default: 3600)",
-    )
-    sync.add_argument(
-        "--max-items",
-        type=int,
-        default=None,
-        help="Stop after processing this many items in one pass",
-    )
-    sync.add_argument(
-        "--concurrency",
-        type=int,
-        default=int(os.environ.get("IMAGE_CANON_CONCURRENCY", "4")),
-        help="Parallel downloads (default: 4)",
-    )
-    sync.add_argument("--dry-run", action="store_true", help="List what would be downloaded")
-
-    status = sub.add_parser("status", help="Show auth and download summary")
-    status.add_argument("--auth-file", type=Path, default=None)
-    status.add_argument("--download-dir", type=Path, default=None)
-    status.add_argument("--api-base", default=None)
-    status.add_argument("--verbose", action="store_true")
-
-    login = sub.add_parser("login", help="Open a browser and save an auth file")
-    login.add_argument("--auth-file", type=Path, default=None)
-    login.add_argument("--download-dir", type=Path, default=None)
-    login.add_argument("--api-base", default=None)
-    login.add_argument("--verbose", action="store_true")
-    login.add_argument("--headless", action="store_true")
-    login.add_argument("--timeout", type=int, default=300)
-
+    for command in ("sync", "status", "login"):
+        child = sub.add_parser(command)
+        child.add_argument("--auth-file", type=Path, default=argparse.SUPPRESS)
+        child.add_argument("--download-dir", type=Path, default=argparse.SUPPRESS)
+        child.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS)
+        if command == "sync":
+            child.add_argument("--once", action="store_true")
+            child.add_argument("--dry-run", action="store_true")
+            child.add_argument("--max-items", type=_positive)
+            child.add_argument(
+                "--interval",
+                type=_positive,
+                default=os.getenv("SYNC_INTERVAL_SECONDS", "3600"),
+            )
+            child.add_argument(
+                "--concurrency",
+                type=_positive,
+                default=os.getenv("IMAGE_CANON_CONCURRENCY", "4"),
+            )
+            child.add_argument("--test-mock-origin", help=argparse.SUPPRESS)
+        elif command == "status":
+            child.add_argument("--healthcheck", action="store_true")
+            child.add_argument("--max-age", type=_positive, default=7200)
+        else:
+            child.add_argument("--timeout", type=_positive, default=300)
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv=None):
+    if os.getenv("IMAGE_CANON_REQUIRE_NONROOT") == "1" and os.geteuid() == 0:
+        print("The runtime requires a non-root user.", file=sys.stderr)
+        return 1
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    # Resolve defaults before command-specific handling.
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    for name in (
+        "urllib3",
+        "urllib3.connectionpool",
+        "botocore",
+        "botocore.auth",
+        "botocore.endpoint",
+        "boto3",
+        "s3transfer",
+        "playwright",
+    ):
+        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
+    if args.verbose:
+        log.setLevel(logging.DEBUG)
     if args.auth_file is None:
         args.auth_file = _default_auth_file()
     if args.download_dir is None:
-        args.download_dir = _default_download_dir()
-
-    debug = args.verbose or os.environ.get("IMAGE_CANON_DEBUG") == "1"
-    logging.basicConfig(
-        level=logging.DEBUG if debug else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
-    if debug:
-        # urllib3/botocore print full presigned URLs (including the temporary
-        # session token) at DEBUG; keep those quiet and rely on our redacted logs.
-        for name in (
-            "botocore",
-            "botocore.https",
-            "urllib3",
-            "urllib3.connectionpool",
-        ):
-            logger = logging.getLogger(name)
-            logger.setLevel(logging.CRITICAL)
-            logger.disabled = True
-
-    if not Path(args.auth_file).exists() and (
-        os.environ.get("AUTH_JSON")
-        or os.environ.get("AUTH_JSON_B64")
-        or os.environ.get("IMAGE_CANON_AUTH_JSON")
-        or os.environ.get("IMAGE_CANON_AUTH_JSON_B64")
-    ):
-        log.warning(
-            "AUTH_JSON/AUTH_JSON_B64 is set; prefer a mounted auth file or "
-            "Docker secret. Environment variables can be visible in "
-            "`docker inspect` and process listings."
+        args.download_dir = Path(
+            os.getenv("DOWNLOAD_DIR")
+            or os.getenv("IMAGE_CANON_DOWNLOAD_DIR")
+            or "downloads"
         )
-
     if args.command == "login":
         from .login import main as login_main
 
-        login_args = [
-            "--auth-file",
-            str(args.auth_file),
-            "--api-base",
-            args.api_base or "https://prd-fe-api.ihub.image.canon",
-        ]
-        if args.headless:
-            login_args.append("--headless")
-        login_args.extend(["--timeout", str(args.timeout)])
-        return login_main(login_args)
-
+        return login_main(
+            ["--auth-file", str(args.auth_file), "--timeout", str(args.timeout)]
+        )
     if args.command == "status":
-        return _run_status(args)
-
-    if args.command == "sync":
+        return _report_status(args)
+    if args.test_mock_origin is not None:
         try:
-            if args.once or not args.interval:
-                return _run_once(args)
-            return _run_daemon(args)
-        except AuthError as exc:
-            log.error("Authentication error: %s", exc)
-            return 1
-
-    parser.error(f"Unknown command: {args.command}")
-    return 2
+            Transport(args.test_mock_origin)
+        except NetworkError:
+            parser.error("Mock configuration requires an explicit HTTP loopback port")
+        if not args.once:
+            parser.error("Mock configuration requires --once")
+    if args.once or args.dry_run:
+        return _attempt(args)[0]
+    return _daemon(args)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

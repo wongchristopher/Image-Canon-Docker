@@ -18,7 +18,7 @@ from image_canon.cli import main as cli_main  # noqa: E402
 
 
 def main() -> int:
-    tmp = Path(tempfile.mkdtemp(prefix="image-canon-env-"))
+    tmp = Path(tempfile.mkdtemp(prefix="image-canon-env-")).resolve()
     payload = {
         "version": 1,
         "user": {
@@ -43,7 +43,7 @@ def main() -> int:
             [
                 "sync",
                 "--once",
-                "--api-base",
+                "--test-mock-origin",
                 server.base_url,
                 "--auth-file",
                 str(tmp / "nested" / "auth.json"),
@@ -60,7 +60,7 @@ def main() -> int:
         for path in (tmp / "downloads").rglob("*")
         if path.is_file()
     )
-    assert len([path for path in files if path != "manifest.json"]) == 4, files
+    assert len([path for path in files if not path.endswith(".json") and not path.startswith(".")]) == 3, files
     print("env auth integration ok:", files)
     return 0
 
