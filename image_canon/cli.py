@@ -49,6 +49,7 @@ def _attempt(args):
             args.download_dir,
             concurrency=args.concurrency,
             dry_run=args.dry_run,
+            previews=args.previews,
         )
         result = downloader.sync_once(args.max_items)
         _event("sync_dry_run" if args.dry_run else "sync_pass", **asdict(result))
@@ -141,6 +142,7 @@ def _report_status(args, *, quiet=False):
             if not isinstance(health, dict):
                 raise ValueError
             manifest = load_manifest(root)
+            counts = manifest.get("last_counts") or {}
             for key in (
                 "pending",
                 "unavailable",
@@ -148,7 +150,7 @@ def _report_status(args, *, quiet=False):
                 "checked_at",
                 "retry_after",
             ):
-                value = health.get(key)
+                value = health.get(key, counts.get(key))
                 if type(value) in (int, float):
                     payload[key] = value
             last = manifest.get("last_sync")
@@ -227,6 +229,11 @@ def build_parser():
                 "--concurrency",
                 type=_positive,
                 default=os.getenv("IMAGE_CANON_CONCURRENCY", "4"),
+            )
+            child.add_argument(
+                "--previews",
+                action="store_true",
+                default=os.getenv("IMAGE_CANON_PREVIEWS") == "1",
             )
             child.add_argument("--test-mock-origin", help=argparse.SUPPRESS)
         elif command == "status":

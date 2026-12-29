@@ -30,6 +30,25 @@ def _response(handler, status, payload, **headers):
     handler.wfile.write(payload)
 
 
+def test_preview_upgrades_without_replacing_preview(server, tmp_path):
+    client = _new(server, tmp_path, previews=True)
+    first = client.sync_once()
+    assert first.originals == 3 and first.previews == first.pending == 1
+    preview = client.download_dir / "2026/12/img-002-preview.jpg"
+    previous = preview.read_bytes()
+    item = server.items[1]["imgInfo"]
+    payload = b"\x00\x00\x00\x14ftypcrx \x00\x00\x00\x00crx "
+    item.update(originalExists=True, contentLength=len(payload))
+    item["links"]["original"] = server.base_url + "/files/new.cr3"
+    server.overrides["/files/new.cr3"] = lambda handler: _response(
+        handler, 200, payload
+    )
+    second = client.sync_once()
+    assert second.originals == 1 and second.previews == second.pending == 0
+    assert preview.read_bytes() == previous
+    assert (client.download_dir / "2026/12/img-002.cr3").read_bytes() == payload
+
+
 @pytest.mark.parametrize("bad_range", [False, True])
 def test_interrupted_transfer_validates_full_range(
     server, tmp_path, monkeypatch, bad_range
@@ -201,6 +220,19 @@ def test_concurrent_pass_lock_and_recovery(server, tmp_path):
     assert not stage.exists()
 
 
+def test_repeated_cursor_marks_pass_failed(server, tmp_path):
+    def repeats(handler):
+        handler._send_json(200, {"Items": [], "LastEvaluatedKey": {"offset": 0}})
+
+    server.overrides["/getFileList"] = repeats
+    client = _new(server, tmp_path)
+    with pytest.raises(DownloadError, match="repeated"):
+        client.sync_once()
+    health = json.loads((client.download_dir / downloader.HEALTH_NAME).read_text())
+    assert health["success"] is False
+    assert health["failed"] == 1 and health["last_successful_sync"] is None
+
+
 def test_download_rate_limit_respects_retry_after(server, tmp_path):
     def rate_limit(handler):
         _response(handler, 429, b"", Retry_After="90")
@@ -242,6 +274,38 @@ def test_disk_full_is_reported_and_partial_not_published(
     assert "disk_full" in caplog.text
     assert not (client.download_dir / "2026/12/img-001.jpg").exists()
     assert not list(client.download_dir.rglob("*.part"))
+
+
+def test_legacy_preview_is_migrated_and_does_not_hide_original(server, tmp_path):
+    client = _new(server, tmp_path)
+    folder = client.download_dir / "2026/12"
+    folder.mkdir(parents=True)
+    existing = folder / "img-001.jpg"
+    existing.write_bytes(FILE_BYTES["img-001-preview.jpg"])
+    manifest = client.download_dir / MANIFEST_NAME
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "last_sync": "2026-12-01T10:00:00+00:00",
+                "files": {
+                    "img-001": {
+                        "filename": "2026/12/img-001.jpg",
+                        "size": existing.stat().st_size,
+                        "source": "download",
+                    }
+                },
+            }
+        )
+    )
+    result = client.sync_once(1)
+    assert result.originals == 1
+    data = json.loads(manifest.read_text())
+    assert data["last_sync"] is None
+    assert data["previews"]["img-001"]["filename"] == "2026/12/img-001.jpg"
+    original = client.download_dir / data["originals"]["img-001"]["filename"]
+    assert original.read_bytes() == FILE_BYTES["img-001.jpg"]
+    assert existing.read_bytes() == FILE_BYTES["img-001-preview.jpg"]
 
 
 def test_dry_run_on_existing_directory_is_read_only(server, tmp_path):
@@ -295,3 +359,20 @@ def test_expired_session_that_cannot_refresh_is_unhealthy(server, tmp_path):
     health = json.loads((client.download_dir / downloader.HEALTH_NAME).read_text())
     assert health["authentication"] == "reauthentication_required"
     assert health["success"] is False
+
+
+def test_retry_after_is_preserved_across_new_instances(server, tmp_path):
+    server.overrides["/files/img-001.jpg"] = lambda handler: _response(
+        handler,
+        429,
+        b"",
+        Retry_After="120",
+    )
+    client = _new(server, tmp_path)
+    client.sync_once()
+    requests = list(server.requests)
+    state = (client.download_dir / downloader.HEALTH_NAME).read_bytes()
+    restarted = _new(server, tmp_path).sync_once()
+    assert restarted.failed == 1 and 110 <= restarted.retry_after <= 121
+    assert server.requests == requests
+    assert (client.download_dir / downloader.HEALTH_NAME).read_bytes() == state

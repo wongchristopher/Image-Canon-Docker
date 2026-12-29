@@ -29,7 +29,7 @@ Run this procedure only with the account owner's approval. Use a dedicated test 
    docker exec canon-live python -m image_canon status
    ```
 
-   Confirm the dry run wrote no files under downloads. Compare sample downloads against the known uploaded bytes with `sha256sum`, and confirm the repeated pass skips verified originals. If a known sample is listed before its original is ready, verify a later pass downloads it after normal Canon processing. Do not alter or delete remote photos to create this case.
+   Confirm the dry run wrote no files under downloads. Compare sample downloads against the known uploaded bytes with `sha256sum`, and confirm the repeated pass skips verified originals. If a known sample is listed before its original is ready, run in a separate isolated test directory with `--previews`, wait for normal Canon processing, and verify a later pass writes the original and preserves the preview. Do not alter or delete remote photos to create this case.
 
 4. On a small test account, run one full uncapped pass and check local health:
 

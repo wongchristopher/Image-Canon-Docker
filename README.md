@@ -38,6 +38,7 @@ The container drops all Linux capabilities, has a read-only root, and can write 
 |---|---:|---|
 | `SYNC_INTERVAL_SECONDS` | 3600 | Time between successful daemon passes. Failures back off and respect server retry timing. |
 | `IMAGE_CANON_CONCURRENCY` | 4 | Up to 8 parallel downloads. |
+| `IMAGE_CANON_PREVIEWS` | 0 | Set to 1 to download separately named previews when the original is pending or unavailable. |
 | `HEALTH_MAX_AGE_SECONDS` | 7200 | Maximum age of the last successful full daemon pass. Increase this when scheduling longer intervals or large first synchronizations. |
 
 A full pass updates the last-success timestamp if the listing finishes and all attempted transfers succeed. Pending originals remain visible even after a successful pass. `original_unavailable` covers explicit absence and HTTP 404/410, since the API evidence available to the downloader does not distinguish all retention expiry cases. HTTP 403 is reported as a failed transfer. When Canon rejects renewal, the daemon reports that interactive reauthentication is required and resumes by reading the replaced file on a later pass.

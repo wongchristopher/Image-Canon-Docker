@@ -1,10 +1,11 @@
-"""Synchronize original media using validated, atomic downloads."""
+"""Synchronize original media and optionally retain separately named previews."""
 
 from __future__ import annotations
 
 import errno
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -56,6 +57,7 @@ class SyncSummary:
     listed: int = 0
     downloaded: int = 0
     originals: int = 0
+    previews: int = 0
     pending: int = 0
     unavailable: int = 0
     skipped: int = 0
@@ -109,12 +111,15 @@ def _extension(img, url, preview):
 
 
 class Downloader:
-    def __init__(self, auth, api, download_dir, concurrency=4, dry_run=False):
+    def __init__(
+        self, auth, api, download_dir, concurrency=4, dry_run=False, previews=False
+    ):
         self.auth = auth
         self.api = api
         self.download_dir = Path(download_dir)
         self.concurrency = max(1, min(concurrency, 8))
         self.dry_run = dry_run
+        self.previews = previews
         self._guard = threading.Lock()
         self._blocked_until = 0.0
         self._media = MediaTransfer(api, self._rate_delay, self._defer)
@@ -224,6 +229,27 @@ class Downloader:
             result.unavailable += 1
             log.info("event=original_unavailable")
 
+        if not self.previews:
+            return
+        if self._is_done(root, manifest["previews"].get(item_id), None):
+            result.skipped += 1
+            return
+        preview = links.get("largeThumbnail")
+        if not preview and original_exists in (False, 0):
+            preview = links.get("download")
+        if not preview and not links:
+            preview, _ = self.api.get_download_url(img, source="extra_large")
+        if preview and self._retrieve(
+            root, manifest["previews"], item_id, img, preview, True, None
+        ):
+            if self.dry_run:
+                result.would_download += 1
+            else:
+                result.previews += 1
+                result.downloaded += 1
+        elif preview:
+            result.failed += 1
+
     def _retrieve(self, root, entries, item_id, img, url, preview, expected):
         self.api.transport.validate(url, "storage", self.api.storage_buckets())
         extension = _extension(img, url, preview)
@@ -268,6 +294,7 @@ class Downloader:
         if not self.dry_run:
             self.api.ensure_fresh()
         cursor = None
+        cursors = set()
         seen = set()
         with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
             for _ in range(MAX_PAGES):
@@ -275,6 +302,11 @@ class Downloader:
                     raise RateLimited(self._rate_delay())
                 items, next_cursor = self._list(cursor, can_refresh=not self.dry_run)
                 self.authenticated = True
+                if next_cursor is not None:
+                    key = json.dumps(next_cursor, sort_keys=True, separators=(",", ":"))
+                    if key in cursors:
+                        raise DownloadError("Listing repeated a pagination cursor")
+                    cursors.add(key)
                 remaining = (
                     max_items - summary.listed if max_items is not None else len(items)
                 )
@@ -330,6 +362,10 @@ class Downloader:
                 raise DownloadError("Listing exceeded pagination safety limit")
         if not self.dry_run and not summary.failed and max_items is None:
             manifest["last_sync"] = utc_now()
+            manifest["last_counts"] = {
+                "pending": summary.pending,
+                "unavailable": summary.unavailable,
+            }
             atomic_write(root, MANIFEST_NAME, json.dumps(manifest).encode())
         return summary
 
@@ -345,11 +381,25 @@ class Downloader:
             "originals_total": len(manifest["originals"]),
             **asdict(self.last_summary),
         }
+        if self.last_summary.retry_after:
+            payload["retry_not_before"] = math.ceil(
+                time.time() + self.last_summary.retry_after
+            )
         atomic_write(root, HEALTH_NAME, json.dumps(payload).encode())
 
     def _run_locked(self, root, max_items):
         success = False
         auth_status = "unknown"
+        try:
+            health = json.loads(read_file(root, HEALTH_NAME))
+            until = health.get("retry_not_before") if isinstance(health, dict) else None
+        except (ValueError, OSError):
+            until = None
+        now = time.time()
+        if type(until) is int and now < until:
+            self.last_summary.retry_after = until - now
+            self.last_summary.failed = 1
+            return self.last_summary
         try:
             try:
                 result = self._sync_locked(root, max_items)
