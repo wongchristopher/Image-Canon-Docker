@@ -77,6 +77,8 @@ jobs:
       - name: Runtime smoke tests
         run: |
           docker build --target runtime -t image-canon-runtime:ci .
+          docker run --rm --network none --entrypoint python image-canon-runtime:ci \
+            -c 'import importlib.util, os; assert os.geteuid() != 0; assert all(importlib.util.find_spec(name) is None for name in ("pip", "ensurepip", "playwright", "pytest"))'
           for smoke in integration_smoke.py integration_env_smoke.py; do
             docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
               --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 -e PYTHONPATH=/app \
