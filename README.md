@@ -12,7 +12,7 @@ Use a trusted, non-root Linux or macOS desktop with Python 3.10+ and Chromium sa
 
 Sign in on the Canon page and complete any MFA or passkey prompts. The helper starts a fresh Chromium context and waits for the Canon web app to establish its session. The helper saves `config/auth.json` with mode `0600`. On supported Linux distributions install Chromium's OS prerequisites using Playwright's documented `install-deps chromium` command if required. If your workstation blocks Chromium sandboxing, use a supported workstation where the sandbox is available. Windows operators can use a supported Linux desktop or VM. Authenticator availability depends on the workstation. [Playwright browser documentation](https://playwright.dev/python/docs/browsers)
 
-Transfer `auth.json` over SSH or SFTP with host-key verification and restrictive local permissions. Treat it as a password-equivalent secret. Use a private staging name on the server while transferring it, then replace `config/auth.json` atomically on the same filesystem. Use the same Canon account for a given download directory.
+Transfer `auth.json` over SSH or SFTP with host-key verification and restrictive local permissions. Treat it as a password-equivalent secret. Use a private staging name on the server while transferring it. If the daemon is running, stop it before replacing `config/auth.json` atomically on the same filesystem, then start it again. This avoids a competing renewal during credential replacement. Use the same Canon account for a given download directory.
 
 ## Deploy on a Linux server
 
