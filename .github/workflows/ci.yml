@@ -86,9 +86,9 @@ jobs:
         run: |
           docker save image-canon-runtime:ci -o "$RUNNER_TEMP/runtime.tar"
           docker run --rm -v "$RUNNER_TEMP/runtime.tar:/scan/runtime.tar:ro" "$TRIVY_IMAGE" \
-            image --input /scan/runtime.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+            image --disable-telemetry --skip-version-check --input /scan/runtime.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
       - name: Scan Docker configuration
         if: always()
         run: |
           docker run --rm -v "$PWD:/src:ro" "$TRIVY_IMAGE" \
-            config --severity HIGH,CRITICAL --exit-code 1 /src/Dockerfile
+            config --disable-telemetry --skip-version-check --severity HIGH,CRITICAL --exit-code 1 /src/Dockerfile
