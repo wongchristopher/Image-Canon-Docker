@@ -159,6 +159,30 @@ def digest_file(stream, headers=None, listed_sha256=None):
     return digest
 
 
+def _media_date(img):
+    value = next(
+        (
+            img[name]
+            for name in ("shootingTime", "shooting_time", "createdTime", "createTime")
+            if img.get(name) is not None
+        ),
+        None,
+    )
+    if value is not None:
+        try:
+            return datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            pass
+        try:
+            seconds = float(value)
+            if seconds > 100_000_000_000:
+                seconds /= 1000
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    return datetime.now(timezone.utc)
+
+
 class MediaTransfer:
     def __init__(self, api, rate_delay, defer):
         self.api = api
@@ -289,11 +313,7 @@ class MediaTransfer:
         raise DownloadError("Download failed after bounded retries")
 
     def store(self, root, item_id, img, url, extension, preview, expected_size):
-        when = img.get("shootingTime") or img.get("createTime") or ""
-        try:
-            date = datetime.fromisoformat(str(when).replace("Z", "+00:00"))
-        except ValueError:
-            date = datetime.now(timezone.utc)
+        date = _media_date(img)
         folder = Path(f"{date.year:04d}/{date.month:02d}")
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", item_id).strip("._")[:100] or "item"
         if preview:

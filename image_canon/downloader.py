@@ -101,12 +101,12 @@ def load_manifest(root):
 
 
 def _extension(img, url, preview):
+    suffix = Path(urlsplit(url).path).suffix.lower()
     if preview:
-        return ".jpg"
+        return suffix if suffix in _EXTENSIONS else ".jpg"
     hint = "." + str(img.get("extName") or img.get("format") or "").lower().lstrip(".")
     if hint in _EXTENSIONS:
         return hint
-    suffix = Path(urlsplit(url).path).suffix.lower()
     return suffix if suffix in _EXTENSIONS else None
 
 
@@ -202,6 +202,8 @@ class Downloader:
             if original_exists is not False and original_exists != 0
             else None
         )
+        if original and original == links.get("largeThumbnail"):
+            original = None
         if not original and original_exists not in (False, 0) and not links:
             zone = self.api._download_zone(img)
             if zone in _ORIGINAL_SOURCES:
@@ -234,9 +236,8 @@ class Downloader:
         if self._is_done(root, manifest["previews"].get(item_id), None):
             result.skipped += 1
             return
-        preview = links.get("largeThumbnail")
-        if not preview and original_exists in (False, 0):
-            preview = links.get("download")
+        preview = links.get("download") if original_exists in (False, 0) else None
+        preview = preview or links.get("largeThumbnail")
         if not preview and not links:
             preview, _ = self.api.get_download_url(img, source="extra_large")
         if preview and self._retrieve(
@@ -323,10 +324,14 @@ class Downloader:
                         continue
                     item_id = next(
                         (
-                            str(img[key]).strip()
-                            for key in ("contentId", "id", "imageId", "s3KeyId")
-                            if isinstance(img.get(key), (str, int))
-                            and str(img[key]).strip()
+                            str(metadata[key]).strip()
+                            for metadata, keys in (
+                                (img, ("contentId", "id", "imageId", "s3KeyId")),
+                                (item, ("contentId", "imageId")),
+                            )
+                            for key in keys
+                            if isinstance(metadata.get(key), (str, int))
+                            and str(metadata[key]).strip()
                         ),
                         "",
                     )

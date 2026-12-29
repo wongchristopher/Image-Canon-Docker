@@ -376,3 +376,38 @@ def test_retry_after_is_preserved_across_new_instances(server, tmp_path):
     assert restarted.failed == 1 and 110 <= restarted.retry_after <= 121
     assert server.requests == requests
     assert (client.download_dir / downloader.HEALTH_NAME).read_bytes() == state
+
+
+def test_opt_in_accepts_video_preview_and_preserves_correct_extension(server, tmp_path):
+    item = server.items[2]["imgInfo"]
+    item["originalExists"] = False
+    client = _new(server, tmp_path, previews=True)
+    result = client.sync_once()
+    assert result.previews == 2 and result.originals == 2
+    video = client.download_dir / "2026/12/img-003-preview.mp4"
+    assert video.read_bytes() == FILE_BYTES["img-003-preview.mp4"]
+
+
+def test_link_also_advertised_as_thumbnail_cannot_satisfy_original(server, tmp_path):
+    client = _new(server, tmp_path, previews=True)
+    img = server.items[0]["imgInfo"]
+    img["links"]["original"] = img["links"]["largeThumbnail"]
+    result = client.sync_once(1)
+    assert result.originals == 0 and result.pending == 1 and result.previews == 1
+
+
+def test_legacy_timestamp_and_outer_listing_id_preserve_local_layout(server, tmp_path):
+    from datetime import datetime, timezone
+
+    item = server.items[0]
+    img = item["imgInfo"]
+    item["contentId"] = img.pop("contentId")
+    img.pop("shootingTime")
+    img["shooting_time"] = int(
+        datetime(2025, 7, 1, tzinfo=timezone.utc).timestamp() * 1000
+    )
+    client = _new(server, tmp_path)
+    assert client.sync_once(1).originals == 1
+    assert (client.download_dir / "2025/07/img-001.jpg").read_bytes() == FILE_BYTES[
+        "img-001.jpg"
+    ]

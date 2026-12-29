@@ -16,10 +16,10 @@ Reviewed against upstream `cc61be5`. See the [initial audit](initial-audit.md) f
 
 ## Verification
 
-- 76 loopback-only tests passed on Python 3.10 and in the Linux Python 3.12 test image. The test image ran with networking disabled. Both production runtime smoke tests passed with a read-only root, dropped capabilities and synthetic credentials.
+- 79 loopback-only tests passed on Python 3.10 and in the Linux Python 3.12 test image. The test image ran with networking disabled. Both production runtime smoke tests passed with a read-only root, dropped capabilities and synthetic credentials.
 - Ruff, Bandit, Actionlint, ShellCheck, Python byte-compilation, Compose security assertions and `git diff --check` passed. The amd64 base from the pinned multi-architecture index built and started under local emulation.
 - pip-audit reported no known vulnerabilities for the final runtime, login, test and audit locks. The audit-tool lock was updated to a patched `filelock` after the initial scanner reported advisories.
-- Trivy initially reported 53 high-severity findings for the Debian slim candidate. The selected smaller Alpine base received pinned BusyBox and SQLite security updates. Trivy reported zero high or critical findings for the patched runtime and Dockerfile scan at verification time.
+- Trivy initially reported 53 high-severity findings for the Debian slim candidate. The selected Alpine base received pinned BusyBox, SQLite, and Kerberos updates. Removing build-only pip addressed its remaining runtime advisories. Trivy reported zero findings across all severities for the patched arm64 and amd64 runtime scans and zero Dockerfile misconfigurations.
 
 ## Outstanding risks and production acceptance
 
