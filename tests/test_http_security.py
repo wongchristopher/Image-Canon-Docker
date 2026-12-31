@@ -102,7 +102,7 @@ def test_link_failure_names_the_item(tmp_path, caplog, monkeypatch, item_count):
 
     monkeypatch.setattr(api, "get_download_url", fail)
     downloader = Downloader(auth, api, tmp_path / "downloads")
-    items = [{"imageId": f"item-{index}"} for index in range(item_count)]
+    items = [{"imageId": f"item-{index}", "analysisStatus": "none"} for index in range(item_count)]
     assert downloader._download_batch(items).failed == item_count
     assert "item-0 (ValueError)" in caplog.text
     assert "synthetic-secret" not in caplog.text
